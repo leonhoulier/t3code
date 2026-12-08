@@ -1,31 +1,57 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * The user's own skills across every agent's home folder: where each one sits, where it came
- * from, whether the copies match, and which agents have it. The only writes are adding a link where nothing
- * exists and removing a link whose files stay reachable, so no skill file can be lost.
+ * The user's skills across every agent's home folder. No skill file is ever deleted: a link
+ * goes only while its files stay listed, and uninstalling moves entries into a bin.
  */
 import * as NodeCrypto from "node:crypto";
 
 import {
   ProviderDriverKind,
   SkillLibraryError,
+  type SkillBinEntry,
   type SkillLibraryAgent,
+  type SkillLibraryDocuments,
+  type SkillLibraryDocumentsInput,
+  type SkillLibraryExport,
+  type SkillLibraryExportInput,
+  type SkillLibraryInstallInput,
+  type SkillLibraryInstallResult,
   type SkillLibraryLinkInput,
+  type SkillLibrarySaveInput,
   type SkillLibraryList,
+  type SkillLibraryRestoreInput,
+  type SkillLibraryRestoreResult,
+  type SkillLibrarySetSourceInput,
+  type SkillLibraryUninstallInput,
   type SkillLibraryUnlinkInput,
+  type SkillLibraryUpdateCheck,
+  type SkillLibraryUsage,
+  type SkillSummary,
   type ServerProviderSkill,
 } from "@t3tools/contracts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
+import * as Result from "effect/Result";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { ServerConfig } from "../config.ts";
+import { ProcessRunner } from "../processRunner.ts";
 import { discoverClaudeSkills, parseSkillYaml } from "../provider/Drivers/ClaudeSkills.ts";
-import { repoLabel } from "./skillRepoLabel.ts";
+import { listBin, moveToBin, restoreFromBin } from "./skillBin.ts";
+import { cloneableUrl, originUrl, parseSource, repoLabel } from "./skillRepoLabel.ts";
+import { claudeOff, codexOff } from "./skillOwnSettings.ts";
+import { checkSkillUpdates, comparableSkill } from "./skillUpdates.ts";
+import { collectSkillUses } from "./skillUsage.ts";
 
 interface AgentFolders {
   /** Folders under the home folder, in the order the agent looks. */
@@ -33,6 +59,11 @@ interface AgentFolders {
   /** Where a new link goes for this agent. */
   readonly linkInto: string;
 }
+
+/** The longest description a SKILL.md is meant to have; the page shows it all on hover. */
+const DESCRIPTION_LIMIT = 1024;
+const shortened = (text: string) =>
+  text.length > DESCRIPTION_LIMIT ? `${text.slice(0, DESCRIPTION_LIMIT - 1)}…` : text;
 
 // From the table in pingdotgg/t3code#17691, which follows vercel-labs/skills' agent list.
 const AGENT_FOLDERS: Readonly<Record<string, AgentFolders>> = {
@@ -65,11 +96,27 @@ const AGENT_FOLDERS: Readonly<Record<string, AgentFolders>> = {
   pi: { read: [".pi/agent/skills", ".agents/skills"], linkInto: ".agents/skills" },
 };
 
+/** The agents whose sessions apply `disabledSkills`; the others cannot hide one skill. */
+const SWITCHED_AGENTS = new Set(["claudeAgent", "codex", "opencode"]);
+
 /** Installed dependencies and VCS data say nothing about whether two skills match. */
 const IGNORED_ENTRIES = new Set([".git", "node_modules", ".venv", "__pycache__", ".DS_Store"]);
 const MAX_COMPARED_FILES = 1_000;
 const MAX_COMPARED_BYTES = 16 * 1024 * 1024;
+/** What can be copied to another environment in one piece. */
+const MAX_COPIED_FILES = 200;
+const MAX_COPIED_BYTES = 4 * 1024 * 1024;
+const MAX_LISTED_FILES = 200;
+const MAX_SHOWN_CHARACTERS = 200_000;
+const FOLDER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---/;
+/** How far back use is counted. */
+const USAGE_WINDOW = Duration.days(90);
+
+/** Repository addresses the user set, by skill name. */
+const Sources = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
+const decodeSources = Schema.decodeUnknownOption(Sources);
+const encodeSources = Schema.encodeSync(Sources);
 
 interface ProviderSummary {
   readonly driver: ProviderDriverKind;
@@ -93,6 +140,44 @@ interface Reported {
   readonly builtIn: boolean;
   readonly file: string;
   readonly description: string;
+}
+
+/** A path that stays inside the folder it is joined to, on every platform. */
+const staysInside = (file: string) =>
+  !file.includes("\\") &&
+  !file.includes("\0") &&
+  !file.includes(":") &&
+  file
+    .split("/")
+    // Windows drops trailing dots and spaces, which would turn `.. ` into `..`.
+    .every((part) => part !== "" && !/[. ]$/.test(part) && !IGNORED_ENTRIES.has(part));
+
+/** A plugin's files and an app's own are replaced by its next update. */
+const isManagedFile = (file: string) =>
+  /[\\/](plugins[\\/]cache|skills[\\/]\.system)[\\/]/.test(file);
+
+/** What a SKILL.md says about itself. */
+function parseManifest(contents: string): Manifest {
+  const frontmatter = FRONTMATTER.exec(contents)?.[1];
+  if (frontmatter === undefined) return {};
+  const text = (value: unknown, limit?: number) =>
+    typeof value === "string" && value.trim() ? value.trim().slice(0, limit) : undefined;
+  try {
+    const parsed = parseSkillYaml(frontmatter) as {
+      readonly name?: unknown;
+      readonly description?: unknown;
+      readonly author?: unknown;
+      readonly metadata?: { readonly author?: unknown };
+    } | null;
+    return {
+      name: text(parsed?.name, 100),
+      // Kept whole for comparing; the list shows the start of it.
+      description: text(parsed?.description),
+      author: text(parsed?.author ?? parsed?.metadata?.author, 80),
+    };
+  } catch {
+    return {};
+  }
 }
 
 /** A description as compared, to tell apart two skills that share a name. */
@@ -125,13 +210,52 @@ export class SkillLibrary extends Context.Service<
     readonly link: (input: SkillLibraryLinkInput) => Effect.Effect<void, SkillLibraryError>;
     /** Removes a link that nothing else goes through, if another entry leads to its files. */
     readonly unlink: (input: SkillLibraryUnlinkInput) => Effect.Effect<void, SkillLibraryError>;
+    readonly usage: (providers: ReadonlyArray<ProviderSummary>) => Effect.Effect<SkillLibraryUsage>;
+    /** Moves every copy of each skill into the bin, unless something else goes through one. */
+    readonly uninstall: (
+      input: SkillLibraryUninstallInput,
+    ) => Effect.Effect<{ readonly id: string }, SkillLibraryError>;
+    readonly bin: Effect.Effect<ReadonlyArray<SkillBinEntry>>;
+    /** Puts back what it can, and names the places that are taken now. */
+    readonly restore: (
+      input: SkillLibraryRestoreInput,
+    ) => Effect.Effect<SkillLibraryRestoreResult, SkillLibraryError>;
+    readonly setSource: (
+      input: SkillLibrarySetSourceInput,
+    ) => Effect.Effect<void, SkillLibraryError>;
+    readonly checkUpdates: Effect.Effect<SkillLibraryUpdateCheck>;
+    readonly documents: (
+      input: SkillLibraryDocumentsInput,
+    ) => Effect.Effect<SkillLibraryDocuments, SkillLibraryError>;
+    /** Reads one copy's files, to install on another environment. */
+    readonly exportCopy: (
+      input: SkillLibraryExportInput,
+    ) => Effect.Effect<SkillLibraryExport, SkillLibraryError>;
+    /** Writes a new skill folder for an agent. Never replaces one. */
+    readonly install: (
+      input: SkillLibraryInstallInput,
+    ) => Effect.Effect<SkillLibraryInstallResult, SkillLibraryError>;
+    readonly save: (input: SkillLibrarySaveInput) => Effect.Effect<void, SkillLibraryError>;
   }
 >()("t3/skills/SkillLibrary") {}
 
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const runner = yield* ProcessRunner;
+  const { stateDir } = yield* ServerConfig;
   const writes = yield* Semaphore.make(1);
+  const readingHistory = yield* Semaphore.make(1);
+  const binDirectory = path.join(stateDir, "skills-bin");
+  const sourcesFile = path.join(stateDir, "skill-sources.json");
+  const provided = <A, E>(
+    effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | ProcessRunner>,
+  ) =>
+    effect.pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ProcessRunner, runner),
+    );
 
   const roots = Effect.gen(function* () {
     const home = yield* HostProcess.HomeDirectory;
@@ -164,7 +288,9 @@ const make = Effect.gen(function* () {
     );
     const display = (file: string) =>
       file === home || file.startsWith(`${home}${path.sep}`) ? `~${file.slice(home.length)}` : file;
-    return { agents, display, home };
+    const claude = overrides.get("claudeAgent")!.to ?? path.join(home, ".claude");
+    const codex = overrides.get("codex")!.to ?? path.join(home, ".codex");
+    return { agents, display, home, claude, codex };
   });
 
   const linkTarget = (file: string) => fs.readLink(file).pipe(Effect.option);
@@ -327,41 +453,18 @@ const make = Effect.gen(function* () {
 
   const readManifest = (file: string) =>
     fs.readFileString(file).pipe(
-      Effect.map((contents): Manifest => {
-        const frontmatter = FRONTMATTER.exec(contents)?.[1];
-        if (frontmatter === undefined) return {};
-        const text = (value: unknown, limit?: number) =>
-          typeof value === "string" && value.trim() ? value.trim().slice(0, limit) : undefined;
-        try {
-          const parsed = parseSkillYaml(frontmatter) as {
-            readonly name?: unknown;
-            readonly description?: unknown;
-            readonly author?: unknown;
-            readonly metadata?: { readonly author?: unknown };
-          } | null;
-          return {
-            name: text(parsed?.name, 100),
-            // Kept whole for comparing; the list shows the start of it.
-            description: text(parsed?.description),
-            author: text(parsed?.author ?? parsed?.metadata?.author, 80),
-          };
-        } catch {
-          return {};
-        }
-      }),
+      Effect.map(parseManifest),
       Effect.orElseSucceed((): Manifest => ({})),
     );
 
   /** A regular file's text, or nothing: reading a pipe would wait for ever. */
   const textOf = (file: string) =>
     fs.stat(file).pipe(
-      Effect.flatMap((info) =>
-        info.type === "File" ? fs.readFileString(file) : Effect.succeed(undefined),
-      ),
+      Effect.flatMap((info) => (info.type === "File" ? fs.readFileString(file) : Effect.undefined)),
       Effect.orElseSucceed(() => undefined),
     );
 
-  /** The origin of the git checkout holding `file`, looking below `ceilings` only. */
+  /** The origin address of the git checkout holding `file`, looking below `ceilings` only. */
   const originOf = Effect.fnUntraced(function* (
     file: string,
     ceilings: ReadonlySet<string>,
@@ -387,7 +490,7 @@ const make = Effect.gen(function* () {
       // A linked worktree keeps the config in the repository it came from.
       const common = (yield* textOf(path.join(gitDir, "commondir")))?.trim() || ".";
       const config = yield* textOf(path.resolve(gitDir, common, "config"));
-      origin = config === undefined ? undefined : repoLabel(config);
+      origin = config === undefined ? undefined : originUrl(config);
       break;
     }
     for (const directory of visited) known.set(directory, origin);
@@ -442,10 +545,17 @@ const make = Effect.gen(function* () {
         identity(other.location) !== identity(entry.location) && other.realPath === entry.realPath,
     );
 
-  const list = Effect.fn("SkillLibrary.list")(function* (
+  const readSources = fs.readFileString(sourcesFile).pipe(
+    Effect.map((text) => Option.getOrUndefined(decodeSources(text))),
+    Effect.orElseSucceed(() => undefined),
+    Effect.map((sources) => new Map(Object.entries(sources ?? {}))),
+  );
+
+  /** Everything on disk, as rows of skills with the entries behind each. */
+  const survey = Effect.fn("SkillLibrary.survey")(function* (
     providers: ReadonlyArray<ProviderSummary>,
   ) {
-    const { agents: folders, display, home } = yield* roots;
+    const { agents: folders, display, home, claude, codex } = yield* roots;
     const agents = new Map<ProviderDriverKind, SkillLibraryAgent>();
     const reports = new Map<ProviderDriverKind, ReadonlyArray<Reported>>();
     for (const provider of providers) {
@@ -456,6 +566,7 @@ const make = Effect.gen(function* () {
         label: provider.displayName?.trim() || provider.driver,
         readFolders: own.read.map(display),
         linkFolder: display(own.linkInto),
+        canTurnOff: SWITCHED_AGENTS.has(provider.driver),
       });
       reports.set(provider.driver, yield* reportedBy(provider));
     }
@@ -508,8 +619,19 @@ const make = Effect.gen(function* () {
       ),
     );
     const origins = new Map<string, string | undefined>();
+    const sources = yield* readSources;
+    const offInClaude = claudeOff(yield* textOf(path.join(claude, "settings.json")));
+    const offInCodex = codexOff(yield* textOf(path.join(codex, "config.toml")));
+    const isOff = (driver: string, entry: Entry) =>
+      driver === "claudeAgent"
+        ? offInClaude.has(entry.name)
+        : driver === "codex" &&
+          (offInCodex.names.has(manifestOf(entry).name ?? entry.name) ||
+            [entry.manifest, path.join(entry.path, "SKILL.md")].some((file) =>
+              offInCodex.paths.has(file.toLowerCase()),
+            ));
 
-    const skills = yield* Effect.forEach(
+    const surveyed = yield* Effect.forEach(
       rows,
       ([key, folderNames]) =>
         Effect.gen(function* () {
@@ -526,10 +648,16 @@ const make = Effect.gen(function* () {
           const own = members.map(manifestOf);
           const description = own.find((manifest) => manifest.description)?.description;
           const author = own.find((manifest) => manifest.author)?.author;
+          let origin: string | undefined;
           let repo: string | undefined;
           for (const entry of members) {
-            repo ??= yield* originOf(entry.manifest, ceilings, origins);
+            if (repo !== undefined) break;
+            origin = yield* originOf(entry.manifest, ceilings, origins);
+            repo = origin === undefined ? undefined : repoLabel(origin);
           }
+          // The user's word counts only where the files give none.
+          const sourceUrl = repo === undefined ? sources.get(name) : undefined;
+          if (sourceUrl !== undefined) repo = repoLabel(sourceUrl);
           const files = new Set(members.map((entry) => identity(entry.manifest)));
           // The name and the whole description of one copy.
           const describes = (skill: Reported) =>
@@ -541,10 +669,26 @@ const make = Effect.gen(function* () {
                 skill.description === comparable(manifest.description)
               );
             });
-          return {
+          // What a switch has to name: each agent has its own idea of what this is called.
+          const invokedAs = [
+            ...new Set([
+              ...members.flatMap((entry) => [entry.name, manifestOf(entry).name ?? entry.name]),
+              ...[...reports.values()]
+                .flat()
+                .filter(
+                  (skill) => files.has(skill.file) || (!listed.has(skill.file) && describes(skill)),
+                )
+                .map((skill) =>
+                  skill.plugin === undefined ? skill.name : `${skill.plugin}:${skill.name}`,
+                ),
+            ]),
+          ].toSorted();
+          const summary: SkillSummary = {
             name,
-            ...(description === undefined ? {} : { description: description.slice(0, 200) }),
+            invokedAs,
+            ...(description === undefined ? {} : { description: shortened(description) }),
             ...(repo === undefined ? {} : { repo }),
+            ...(sourceUrl === undefined ? {} : { sourceUrl }),
             ...(author === undefined ? {} : { author }),
             copies: members.map((entry) => ({
               name: entry.name,
@@ -560,11 +704,13 @@ const make = Effect.gen(function* () {
             })),
             readBy: [...agents.keys()].flatMap((driver) => {
               const reads = folders.get(driver)!.read;
-              const read = new Set(
-                members
-                  .filter((entry) => reads.includes(entry.folder))
-                  .map((entry) => entry.realPath),
+              const own = members.filter((entry) => reads.includes(entry.folder));
+              const read = new Set(own.map((entry) => entry.realPath));
+              // A folder is off only when every entry leading to it is.
+              const stillOn = new Set(
+                own.filter((entry) => !isOff(driver, entry)).map((entry) => entry.realPath),
               );
+              const off = read.size - stillOn.size;
               // Claude's report is read now. Others are cached and name a file by where it
               // leads, so one can outlive its link: only plugins and built-ins, which
               // no link here provides, say something the folders above do not.
@@ -586,6 +732,7 @@ const make = Effect.gen(function* () {
                 {
                   driver,
                   folders: read.size,
+                  ...(off > 0 ? { off } : {}),
                   ...(other === undefined
                     ? {}
                     : { elsewhere: other.plugin === undefined ? {} : { plugin: other.plugin } }),
@@ -593,14 +740,226 @@ const make = Effect.gen(function* () {
               ];
             }),
           };
+          return {
+            summary,
+            members,
+            declared: [...new Set(members.map((entry) => manifestOf(entry).name ?? entry.name))],
+            cloneUrl: sourceUrl ?? (origin === undefined ? undefined : cloneableUrl(origin)),
+          };
         }),
       { concurrency: 1 },
     );
     return {
       agents: [...agents.values()],
-      skills: skills.toSorted((left, right) => left.name.localeCompare(right.name)),
+      rows: surveyed.toSorted((left, right) => left.summary.name.localeCompare(right.summary.name)),
+      folders,
+      claude,
+      codex,
+      home,
     };
   });
+
+  const list = Effect.fn("SkillLibrary.list")(function* (
+    providers: ReadonlyArray<ProviderSummary>,
+  ) {
+    const { agents, rows } = yield* survey(providers);
+    return { agents, skills: rows.map((row) => row.summary) };
+  });
+
+  /** The surveyed rows with these names, or an error for the first that isn't there. */
+  const rowsNamed = Effect.fnUntraced(function* (names: ReadonlyArray<string>) {
+    const surveyed = yield* survey([]);
+    const byRow = new Map(surveyed.rows.map((row) => [row.summary.name, row]));
+    const missing = names.find((name) => !byRow.has(name));
+    if (missing !== undefined) {
+      return yield* new SkillLibraryError({ reason: "notFound", path: missing });
+    }
+    return { ...surveyed, selected: [...new Set(names)].map((name) => byRow.get(name)!) };
+  });
+
+  const usage = Effect.fn("SkillLibrary.usage")(function* (
+    providers: ReadonlyArray<ProviderSummary>,
+  ) {
+    const { agents, rows, claude, codex, home } = yield* survey(providers);
+    const has = (driver: string) => agents.some((agent) => agent.driver === driver);
+    const now = yield* DateTime.now;
+    const history = yield* provided(
+      collectSkillUses({
+        sources: [
+          ...(has("claudeAgent")
+            ? [{ format: "claude" as const, directory: path.join(claude, "projects") }]
+            : []),
+          ...(has("codex")
+            ? ["sessions", "archived_sessions"].map((folder) => ({
+                format: "codex" as const,
+                directory: path.join(codex, folder),
+              }))
+            : []),
+        ],
+        cacheFile: path.join(stateDir, "skill-usage.json"),
+        sinceMs: DateTime.toEpochMillis(DateTime.subtractDuration(now, USAGE_WINDOW)),
+      }),
+    ).pipe(readingHistory.withPermits(1));
+
+    const byFolder = new Map<string, string>();
+    for (const { summary, members } of rows) {
+      for (const entry of members) {
+        for (const folder of [
+          entry.path,
+          entry.location,
+          entry.realPath,
+          path.dirname(entry.manifest),
+        ]) {
+          byFolder.set(identity(folder), summary.name);
+        }
+      }
+    }
+    const expand = (folder: string) =>
+      folder
+        .replace(/^(~|\$HOME|\$\{HOME\})(?=\/)/, () => home)
+        .replace(/^(\$CODEX_HOME|\$\{CODEX_HOME\})(?=\/)/, () => codex);
+    // A plugin's skill is used from the plugin's own copy, wherever the listed one sits.
+    const fromPlugin = (folder: string, driver: string) => {
+      const match = /\/plugins\/cache\/[^/]+\/([^/]+)\/[^/]+\/skills\/([^/]+)$/.exec(folder);
+      if (match === null) return undefined;
+      return rows.find(
+        (row) =>
+          (row.declared.includes(match[2]!) ||
+            row.members.some((entry) => entry.name === match[2])) &&
+          row.summary.readBy.some(
+            (reader) => reader.driver === driver && reader.elsewhere?.plugin === match[1],
+          ),
+      )?.summary.name;
+    };
+
+    const formats = [
+      { format: "claude", driver: ProviderDriverKind.make("claudeAgent"), estimated: false },
+      { format: "codex", driver: ProviderDriverKind.make("codex"), estimated: true },
+    ] as const;
+    const iso = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
+    return {
+      history: formats.flatMap(({ format, driver, estimated }) => {
+        const found = history.get(format);
+        return found === undefined ? [] : [{ driver, since: iso(found.since), estimated }];
+      }),
+      uses: formats.flatMap(({ format, driver }) => {
+        const totals = new Map<string, { count: number; lastUsedAt: number }>();
+        for (const [folder, use] of history.get(format)?.folders ?? []) {
+          const expanded = expand(folder);
+          const name = byFolder.get(identity(expanded)) ?? fromPlugin(expanded, driver);
+          if (name === undefined) continue;
+          const total = totals.get(name) ?? { count: 0, lastUsedAt: 0 };
+          totals.set(name, {
+            count: total.count + use.count,
+            lastUsedAt: Math.max(total.lastUsedAt, use.lastUsedAt),
+          });
+        }
+        return [...totals].map(([name, total]) => ({
+          name,
+          driver,
+          count: total.count,
+          lastUsedAt: iso(total.lastUsedAt),
+        }));
+      }),
+    };
+  });
+
+  const uninstall = Effect.fn("SkillLibrary.uninstall")(function* (
+    input: SkillLibraryUninstallInput,
+  ) {
+    const { selected, rows, folders } = yield* rowsNamed(input.names);
+    // Two skill folders that are one list the same entry twice.
+    const moving = new Map(
+      selected.flatMap((row) =>
+        row.members.map((entry) => [identity(entry.location), entry.location] as const),
+      ),
+    );
+    const moves = (file: string) => {
+      const folded = identity(file);
+      return [...moving.keys()].some(
+        (key) => folded === key || folded.startsWith(`${key}${path.sep}`),
+      );
+    };
+    // What stays must still lead where it did.
+    const users = rows
+      .filter((row) =>
+        row.members.some(
+          (entry) =>
+            !moving.has(identity(entry.location)) &&
+            [entry.location, entry.realPath, entry.manifest, ...entry.via].some(moves),
+        ),
+      )
+      .map((row) => row.summary.name);
+    for (const folder of new Set([...folders.values()].flatMap((agent) => agent.read))) {
+      const reached = yield* follow(folder);
+      if (reached.links.size > 0 && [reached.path, ...reached.links].some(moves)) {
+        users.push(folder);
+      }
+    }
+    const names = selected.map((row) => row.summary.name);
+    if (users.length > 0) {
+      return yield* new SkillLibraryError({
+        reason: "inUse",
+        path: names.length === 1 ? names[0]! : `${names.length} skills`,
+        users,
+      });
+    }
+    const id = yield* provided(moveToBin(binDirectory, names, [...moving.values()]));
+    return { id };
+  }, writes.withPermits(1));
+
+  const restore = Effect.fn("SkillLibrary.restore")(function* (input: SkillLibraryRestoreInput) {
+    const { display } = yield* roots;
+    const { occupied } = yield* provided(restoreFromBin(binDirectory, input.id));
+    return { occupied: occupied.map(display) };
+  }, writes.withPermits(1));
+
+  const setSource = Effect.fn("SkillLibrary.setSource")(function* (
+    input: SkillLibrarySetSourceInput,
+  ) {
+    const url = input.url.trim() === "" ? "" : parseSource(input.url);
+    // What was typed is not repeated: it can hold a password.
+    if (url === undefined) {
+      return yield* new SkillLibraryError({ reason: "invalidSource", path: input.names[0] });
+    }
+    const sources = yield* readSources;
+    for (const name of input.names) {
+      if (url === "") sources.delete(name);
+      else sources.set(name, url);
+    }
+    yield* provided(
+      writeFileStringAtomically({
+        filePath: sourcesFile,
+        contents: encodeSources(Object.fromEntries(sources)),
+      }),
+    ).pipe(
+      Effect.mapError(
+        (cause) => new SkillLibraryError({ reason: "failed", path: sourcesFile, cause }),
+      ),
+    );
+  }, writes.withPermits(1));
+
+  const checkUpdates = Effect.gen(function* () {
+    const { rows } = yield* survey([]);
+    const installed = yield* Effect.forEach(
+      rows.filter((row) => row.cloneUrl !== undefined),
+      (row) =>
+        Effect.gen(function* () {
+          const texts = yield* Effect.forEach(
+            [...new Set(row.members.map((entry) => entry.manifest))],
+            textOf,
+          );
+          return {
+            name: row.summary.name,
+            url: row.cloneUrl!,
+            aliases: new Set([...row.declared, ...row.members.map((entry) => entry.name)]),
+            texts: texts.flatMap((text) => (text === undefined ? [] : [comparableSkill(text)])),
+          };
+        }),
+      { concurrency: 16 },
+    );
+    return yield* provided(checkSkillUpdates(installed, (text) => parseManifest(text).name));
+  }).pipe(Effect.withSpan("SkillLibrary.checkUpdates"));
 
   const link = Effect.fn("SkillLibrary.link")(function* (input: SkillLibraryLinkInput) {
     const { agents, display } = yield* roots;
@@ -630,6 +989,232 @@ const make = Effect.gen(function* () {
         (cause) => new SkillLibraryError({ reason: "failed", path: display(destination), cause }),
       ),
     );
+  }, writes.withPermits(1));
+
+  /**
+   * The plain files in a skill folder, up to `limit`. Links are never followed, so what
+   * is read is only what the folder itself holds.
+   */
+  const filesIn = Effect.fnUntraced(function* (root: string, limit: number) {
+    const files: Array<{ path: string; absolute: string; bytes: number; executable: boolean }> = [];
+    const skipped: Array<string> = [];
+    let truncated = false;
+    const walk: (relative: string) => Effect.Effect<void> = Effect.fnUntraced(function* (
+      relative: string,
+    ) {
+      const names = yield* fs
+        .readDirectory(path.join(root, relative))
+        .pipe(Effect.orElseSucceed(() => []));
+      for (const name of names.toSorted()) {
+        if (IGNORED_ENTRIES.has(name)) continue;
+        if (files.length >= limit) {
+          truncated = true;
+          return;
+        }
+        const child = relative === "" ? name : `${relative}/${name}`;
+        const absolute = path.join(root, child);
+        const stat = Option.isSome(yield* linkTarget(absolute))
+          ? undefined
+          : yield* fs.stat(absolute).pipe(Effect.orElseSucceed(() => undefined));
+        if (stat?.type === "Directory") yield* walk(child);
+        else if (stat?.type !== "File") skipped.push(child);
+        else {
+          files.push({
+            path: child,
+            absolute,
+            bytes: Number(stat.size),
+            executable: (stat.mode & 0o111) !== 0,
+          });
+        }
+      }
+    });
+    yield* walk("");
+    return { files, skipped, truncated };
+  });
+
+  const documents = Effect.fn("SkillLibrary.documents")(function* (
+    input: SkillLibraryDocumentsInput,
+  ) {
+    const { display } = yield* roots;
+    const { selected } = yield* rowsNamed([input.name]);
+    const folders = Map.groupBy(selected[0]!.members, (entry) => entry.realPath);
+    const read = yield* Effect.forEach(
+      folders,
+      ([realPath, entries]) =>
+        Effect.gen(function* () {
+          const found = yield* filesIn(realPath, MAX_LISTED_FILES);
+          const files = yield* Effect.forEach(
+            found.files,
+            (file) =>
+              (file.bytes > MAX_COPIED_BYTES
+                ? Effect.succeed(`size:${file.bytes}`)
+                : fs.readFile(file.absolute).pipe(
+                    Effect.map((data) =>
+                      NodeCrypto.createHash("sha256").update(data).digest("hex").slice(0, 16),
+                    ),
+                    Effect.orElseSucceed(() => "unreadable"),
+                  )
+              ).pipe(Effect.map((digest) => ({ path: file.path, digest }))),
+            { concurrency: 8 },
+          );
+          const skillMd = (yield* textOf(entries[0]!.manifest)) ?? "";
+          return {
+            paths: entries.map((entry) => display(entry.path)),
+            skillMd: skillMd.slice(0, MAX_SHOWN_CHARACTERS),
+            files,
+            truncated: found.truncated,
+            // Saving text that was cut off would cut the file.
+            editablePaths:
+              skillMd.length > MAX_SHOWN_CHARACTERS
+                ? []
+                : entries
+                    .filter((entry) => !isManagedFile(entry.manifest))
+                    .map((entry) => display(entry.path)),
+          };
+        }),
+      { concurrency: 4 },
+    );
+    // Folders holding the same files are one version, shown once.
+    const versions = Map.groupBy(read, (version) =>
+      JSON.stringify([version.skillMd, version.files]),
+    );
+    return {
+      versions: [...versions.values()].map((same) => ({
+        ...same[0]!,
+        paths: same.flatMap((version) => version.paths),
+        editablePaths: same.flatMap((version) => version.editablePaths),
+      })),
+    };
+  });
+
+  const save = Effect.fn("SkillLibrary.save")(function* (input: SkillLibrarySaveInput) {
+    const { display } = yield* roots;
+    // As with linking, only copies this scan found, never a path of the client's own.
+    const { selected } = yield* rowsNamed([input.name]);
+    const members = new Map(selected[0]!.members.map((entry) => [display(entry.path), entry]));
+    const files = new Map<string, string>();
+    for (const shown of input.paths) {
+      const entry = members.get(shown);
+      if (entry === undefined || isManagedFile(entry.manifest)) {
+        return yield* new SkillLibraryError({ reason: "notFound", path: shown });
+      }
+      // Links can lead several copies to one file.
+      files.set(entry.manifest, shown);
+    }
+    const before = parseManifest(input.previous);
+    const after = parseManifest(input.content);
+    if (
+      after.name !== before.name ||
+      (before.description !== undefined && after.description === undefined)
+    ) {
+      return yield* new SkillLibraryError({ reason: "invalidSkill", path: input.paths[0] });
+    }
+    // Every copy is checked before any is written, so a refusal leaves them all alike.
+    for (const [file, shown] of files) {
+      const current = yield* textOf(file);
+      if (current !== input.previous && current !== input.content) {
+        return yield* new SkillLibraryError({ reason: "changed", path: shown });
+      }
+    }
+    yield* Effect.forEach(
+      files,
+      ([file, shown]) =>
+        provided(writeFileStringAtomically({ filePath: file, contents: input.content })).pipe(
+          Effect.mapError(
+            (cause) => new SkillLibraryError({ reason: "failed", path: shown, cause }),
+          ),
+        ),
+      { discard: true },
+    ).pipe(Effect.uninterruptible);
+  }, writes.withPermits(1));
+
+  const exportCopy = Effect.fn("SkillLibrary.exportCopy")(function* (
+    input: SkillLibraryExportInput,
+  ) {
+    const { display } = yield* roots;
+    // As with linking, only a copy this scan found, never a path of the client's own.
+    const source = (yield* scan()).entries.find(
+      (entry) => entry.name === input.name && display(entry.path) === input.from,
+    );
+    if (source === undefined) {
+      return yield* new SkillLibraryError({ reason: "notFound", path: input.from });
+    }
+    const found = yield* filesIn(source.realPath, MAX_COPIED_FILES);
+    const bytes = found.files.reduce((sum, file) => sum + file.bytes, 0);
+    if (found.truncated || bytes > MAX_COPIED_BYTES) {
+      return yield* new SkillLibraryError({ reason: "tooLarge", path: input.from });
+    }
+    const files = yield* Effect.forEach(
+      found.files,
+      (file) =>
+        fs.readFile(file.absolute).pipe(
+          Effect.map((data) => ({
+            path: file.path,
+            base64: Base64.encode(data),
+            executable: file.executable,
+          })),
+          Effect.mapError(
+            (cause) => new SkillLibraryError({ reason: "failed", path: input.from, cause }),
+          ),
+        ),
+      { concurrency: 8 },
+    );
+    return { folder: source.name, files, skipped: found.skipped };
+  });
+
+  const install = Effect.fn("SkillLibrary.install")(function* (input: SkillLibraryInstallInput) {
+    const { agents, display } = yield* roots;
+    const agent = agents.get(input.driver);
+    if (agent === undefined) {
+      return yield* new SkillLibraryError({ reason: "unsupportedAgent", path: input.folder });
+    }
+    const destination = path.join(agent.linkInto, input.folder);
+    const shown = display(destination);
+    const invalid = () => new SkillLibraryError({ reason: "invalidFiles", path: shown });
+    const paths = input.files.map((file) => file.path);
+    if (
+      !FOLDER_NAME.test(input.folder) ||
+      /\.$/.test(input.folder) ||
+      !paths.every(staysInside) ||
+      !paths.includes("SKILL.md") ||
+      new Set(paths.map(identity)).size !== paths.length
+    ) {
+      return yield* invalid();
+    }
+    const files: Array<{ path: string; data: Uint8Array; executable: boolean }> = [];
+    for (const file of input.files) {
+      const data = Base64.decode(file.base64);
+      if (Result.isFailure(data)) return yield* invalid();
+      files.push({ path: file.path, data: data.success, executable: file.executable });
+    }
+    if (
+      files.length > MAX_COPIED_FILES ||
+      files.reduce((sum, file) => sum + file.data.length, 0) > MAX_COPIED_BYTES
+    ) {
+      return yield* new SkillLibraryError({ reason: "tooLarge", path: shown });
+    }
+    const occupied =
+      Option.isSome(yield* linkTarget(destination)) ||
+      (yield* fs.exists(destination).pipe(Effect.orElseSucceed(() => true)));
+    if (occupied) return yield* new SkillLibraryError({ reason: "occupied", path: shown });
+
+    // Written aside and renamed in, so an agent never reads half a skill.
+    const staging = path.join(agent.linkInto, `.t3-installing-${NodeCrypto.randomUUID()}`);
+    yield* Effect.gen(function* () {
+      yield* fs.makeDirectory(staging, { recursive: true });
+      for (const file of files) {
+        const target = path.join(staging, file.path);
+        yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+        yield* fs.writeFile(target, file.data);
+        if (file.executable) yield* fs.chmod(target, 0o755);
+      }
+      yield* fs.rename(staging, destination);
+    }).pipe(
+      Effect.ensuring(fs.remove(staging, { recursive: true, force: true }).pipe(Effect.ignore)),
+      Effect.mapError((cause) => new SkillLibraryError({ reason: "failed", path: shown, cause })),
+      Effect.uninterruptible,
+    );
+    return { path: shown };
   }, writes.withPermits(1));
 
   const unlink = Effect.fn("SkillLibrary.unlink")(function* (input: SkillLibraryUnlinkInput) {
@@ -667,6 +1252,16 @@ const make = Effect.gen(function* () {
     list,
     link,
     unlink,
+    usage,
+    uninstall,
+    documents,
+    exportCopy,
+    install,
+    save,
+    bin: provided(listBin(binDirectory)),
+    restore,
+    setSource,
+    checkUpdates,
   });
 });
 

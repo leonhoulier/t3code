@@ -162,6 +162,46 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }),
     ).pipe(Effect.provide(layerServerSettings())),
   );
+  it.effect("switches skills by name, and says which ones changed so they can be undone", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const projectId = ProjectId.make("project");
+      const saved = fs
+        .readFileString(config.settingsPath)
+        .pipe(Effect.flatMap(decodeServerSettingsJson));
+      const switchSkills = (names: string[], enabled: boolean, project?: ProjectId) =>
+        service.updateSkillSwitches({ names, enabled, projectId: project });
+
+      yield* service.updateSettings({ disabledSkills: ["Old"] });
+      // Already off, whatever the spelling, is not a change.
+      assert.deepEqual(yield* switchSkills(["old", "seo", "vendor:seo"], false), [
+        "seo",
+        "vendor:seo",
+      ]);
+      assert.deepEqual((yield* saved).disabledSkills, ["Old", "seo", "vendor:seo"]);
+      assert.deepEqual(yield* switchSkills(["old"], true), ["old"]);
+      assert.deepEqual((yield* saved).disabledSkills, ["seo", "vendor:seo"]);
+
+      // A project turns one back on and one off, without touching the environment.
+      assert.deepEqual(yield* switchSkills(["seo"], true, projectId), ["seo"]);
+      assert.deepEqual(yield* switchSkills(["notes"], false, projectId), ["notes"]);
+      assert.deepEqual((yield* saved).projectSettingsOverrides[projectId]?.disabledSkills, {
+        seo: false,
+        notes: true,
+      });
+      assert.deepEqual((yield* saved).disabledSkills, ["seo", "vendor:seo"]);
+      // Back to what the environment says leaves no switch behind.
+      yield* switchSkills(["SEO"], false, projectId);
+      yield* switchSkills(["notes"], true, projectId);
+      assert.deepEqual(
+        (yield* saved).projectSettingsOverrides[projectId]?.disabledSkills ?? {},
+        {},
+      );
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;

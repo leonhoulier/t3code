@@ -82,9 +82,25 @@ supported yet.
 
 ## Skills
 
-`"disabledSkills": ["grill-me"]` hides those skills from agents on the environment. Use each skill's
-exact name. Only Claude, Codex and OpenCode apply it; other agents have no way to hide one skill, so they
-can still use it.
+**Settings → Skills** lists the skills in your agents' folders on an environment, which agents have
+each one and how often it was used.
+
+- **Add** gives another agent a skill by linking its folder there.
+- The switch hides a skill from agents without touching its files. Pick a project at the top of
+  Settings to switch it for that project only. You can also ask an agent, such as "turn off the SEO
+  skills for this project" or "bring them back for this thread".
+- **Trim unused** switches off the skills your session history never mentions. It appears once there
+  are two weeks of history, and **Undo** brings them back.
+- A skill's menu opens its SKILL.md and compares copies that differ, or opens a thread to improve it.
+  Edit changes the file there. Saving writes every copy that reads the same, and skips copies that
+  come from a plugin.
+- With another environment connected, **Across devices** shows which has which skill and copies one
+  over. Both environments need a T3 Code version with this page. Links inside a skill are not copied.
+- **Uninstall** moves a skill's folders aside, and you can put them back.
+
+In the file, `"disabledSkills": ["grill-me"]` hides those skills from agents on the environment. Use
+each skill's exact name. Only Claude, Codex and OpenCode apply it; other agents have no way to hide
+one skill, so they can still use it. Claude also keeps the skills that come from its plugins.
 
 ## Per project
 

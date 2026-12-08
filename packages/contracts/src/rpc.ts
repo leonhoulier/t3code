@@ -13,10 +13,26 @@ import {
   AgentToolsListInput,
 } from "./agentTools.ts";
 import {
+  SkillBinEntry,
   SkillLibraryError,
   SkillLibraryLinkInput,
   SkillLibraryList,
+  SkillLibraryRestoreInput,
+  SkillLibraryRestoreResult,
+  SkillLibraryDocuments,
+  SkillLibraryDocumentsInput,
+  SkillLibraryExport,
+  SkillLibraryExportInput,
+  SkillLibraryInstallInput,
+  SkillLibraryInstallResult,
+  SkillLibrarySaveInput,
+  SkillLibrarySetSwitchesInput,
+  SkillLibrarySetSwitchesResult,
+  SkillLibrarySetSourceInput,
+  SkillLibraryUninstallInput,
   SkillLibraryUnlinkInput,
+  SkillLibraryUpdateCheck,
+  SkillLibraryUsage,
 } from "./skillLibrary.ts";
 import {
   McpAppCallToolInput,
@@ -636,6 +652,17 @@ export const WS_METHODS = {
   skillLibraryList: "skillLibrary.list",
   skillLibraryLink: "skillLibrary.link",
   skillLibraryUnlink: "skillLibrary.unlink",
+  skillLibraryUsage: "skillLibrary.usage",
+  skillLibrarySetSwitches: "skillLibrary.setSwitches",
+  skillLibraryDocuments: "skillLibrary.documents",
+  skillLibraryExport: "skillLibrary.export",
+  skillLibraryInstall: "skillLibrary.install",
+  skillLibraryUninstall: "skillLibrary.uninstall",
+  skillLibraryBin: "skillLibrary.bin",
+  skillLibraryRestore: "skillLibrary.restore",
+  skillLibrarySave: "skillLibrary.save",
+  skillLibrarySetSource: "skillLibrary.setSource",
+  skillLibraryCheckUpdates: "skillLibrary.checkUpdates",
   serverGetProviderRuntimeModeLimits: "server.getProviderRuntimeModeLimits",
   serverUpdateProvider: "server.updateProvider",
   serverUpdateServer: "server.updateServer",
@@ -1030,6 +1057,70 @@ const WsSkillLibraryLinkRpc = Rpc.make(WS_METHODS.skillLibraryLink, {
 const WsSkillLibraryUnlinkRpc = Rpc.make(WS_METHODS.skillLibraryUnlink, {
   payload: SkillLibraryUnlinkInput,
   error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryUsageRpc = Rpc.make(WS_METHODS.skillLibraryUsage, {
+  payload: Schema.Struct({}),
+  success: SkillLibraryUsage,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsSkillLibrarySetSwitchesRpc = Rpc.make(WS_METHODS.skillLibrarySetSwitches, {
+  payload: SkillLibrarySetSwitchesInput,
+  success: SkillLibrarySetSwitchesResult,
+  error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryDocumentsRpc = Rpc.make(WS_METHODS.skillLibraryDocuments, {
+  payload: SkillLibraryDocumentsInput,
+  success: SkillLibraryDocuments,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryExportRpc = Rpc.make(WS_METHODS.skillLibraryExport, {
+  payload: SkillLibraryExportInput,
+  success: SkillLibraryExport,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryInstallRpc = Rpc.make(WS_METHODS.skillLibraryInstall, {
+  payload: SkillLibraryInstallInput,
+  success: SkillLibraryInstallResult,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibrarySaveRpc = Rpc.make(WS_METHODS.skillLibrarySave, {
+  payload: SkillLibrarySaveInput,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryUninstallRpc = Rpc.make(WS_METHODS.skillLibraryUninstall, {
+  payload: SkillLibraryUninstallInput,
+  success: Schema.Struct({ id: Schema.String }),
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryBinRpc = Rpc.make(WS_METHODS.skillLibraryBin, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(SkillBinEntry),
+  error: EnvironmentAuthorizationError,
+});
+
+const WsSkillLibraryRestoreRpc = Rpc.make(WS_METHODS.skillLibraryRestore, {
+  payload: SkillLibraryRestoreInput,
+  success: SkillLibraryRestoreResult,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibrarySetSourceRpc = Rpc.make(WS_METHODS.skillLibrarySetSource, {
+  payload: SkillLibrarySetSourceInput,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryCheckUpdatesRpc = Rpc.make(WS_METHODS.skillLibraryCheckUpdates, {
+  payload: Schema.Struct({}),
+  success: SkillLibraryUpdateCheck,
+  error: EnvironmentAuthorizationError,
 });
 
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
@@ -2736,6 +2827,17 @@ export const WsRpcGroup = RpcGroup.make(
   WsSkillLibraryListRpc,
   WsSkillLibraryLinkRpc,
   WsSkillLibraryUnlinkRpc,
+  WsSkillLibraryUsageRpc,
+  WsSkillLibrarySetSwitchesRpc,
+  WsSkillLibraryDocumentsRpc,
+  WsSkillLibraryExportRpc,
+  WsSkillLibraryInstallRpc,
+  WsSkillLibrarySaveRpc,
+  WsSkillLibraryUninstallRpc,
+  WsSkillLibraryBinRpc,
+  WsSkillLibraryRestoreRpc,
+  WsSkillLibrarySetSourceRpc,
+  WsSkillLibraryCheckUpdatesRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
