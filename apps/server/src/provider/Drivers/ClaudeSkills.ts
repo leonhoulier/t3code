@@ -60,33 +60,35 @@ function parseFrontmatterBoolean(value: unknown): boolean | undefined {
   }
 }
 
+/** A SKILL.md's frontmatter as YAML, also accepting what Claude does. Throws when it cannot. */
+export function parseSkillYaml(frontmatter: string): unknown {
+  try {
+    return parseYamlDocument(frontmatter);
+  } catch {
+    // Repair Claude's accepted ': ' scalars without disturbing comments or YAML structure.
+    return parseYamlDocument(
+      frontmatter.replace(/^([\w-]+:[ \t]*)([^\r\n]*)/gm, (line, prefix: string, value: string) => {
+        const scalar = value.split(/[ \t]+#/)[0] ?? "";
+        if (!/:[ \t]/.test(scalar) || /^(?:["'[\]{}|>&*!#%@`]|[-?:](?:[ \t]|$))/.test(scalar)) {
+          return line;
+        }
+        return `${prefix}${JSON.stringify(scalar)}${value.slice(scalar.length)}`;
+      }),
+    );
+  }
+}
+
 function parseSkillFrontmatter(contents: string): SkillFrontmatter {
   const match = FRONTMATTER_PATTERN.exec(contents);
   if (!match) {
     return { kind: "missing" };
   }
 
-  const frontmatter = match[1] ?? "";
   let parsed: unknown;
   try {
-    parsed = parseYamlDocument(frontmatter);
+    parsed = parseSkillYaml(match[1] ?? "");
   } catch {
-    // Repair Claude's accepted ': ' scalars without disturbing comments or YAML structure.
-    const repaired = frontmatter.replace(
-      /^([\w-]+:[ \t]*)([^\r\n]*)/gm,
-      (line, prefix: string, value: string) => {
-        const scalar = value.split(/[ \t]+#/)[0] ?? "";
-        if (!/:[ \t]/.test(scalar) || /^(?:["'[\]{}|>&*!#%@`]|[-?:](?:[ \t]|$))/.test(scalar)) {
-          return line;
-        }
-        return `${prefix}${JSON.stringify(scalar)}${value.slice(scalar.length)}`;
-      },
-    );
-    try {
-      parsed = parseYamlDocument(repaired);
-    } catch {
-      return { kind: "malformed" };
-    }
+    return { kind: "malformed" };
   }
   if (typeof parsed !== "object" || parsed === null) {
     return { kind: "malformed" };

@@ -2037,6 +2037,19 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:agent-mcp-servers",
       tag: WS_METHODS.toolsAgentMcpServers,
     }),
+    /** The user's skills across every agent's folders on the environment. */
+    skillLibrary: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:skill-library",
+      tag: WS_METHODS.skillLibraryList,
+    }),
+    skillLibraryLink: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-link",
+      tag: WS_METHODS.skillLibraryLink,
+    }),
+    skillLibraryUnlink: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-unlink",
+      tag: WS_METHODS.skillLibraryUnlink,
+    }),
     mcpGatewaySignInStart: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-gateway-sign-in-start",
       tag: WS_METHODS.mcpGatewaySignInStart,
