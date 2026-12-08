@@ -25,6 +25,7 @@ import {
   type SecretReference,
   withIdleCompaction,
 } from "@t3tools/contracts";
+import { mergeProjectDisabledSkills } from "@t3tools/shared/projectSettings";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -303,6 +304,55 @@ function setProjectMcpServer(
   };
 }
 
+export interface SkillSwitchChange {
+  /** Exactly as the agents name them. */
+  readonly names: ReadonlyArray<string>;
+  readonly enabled: boolean;
+  /** Absent for the whole environment. */
+  readonly projectId?: ProjectId | undefined;
+}
+
+/** `settings` with skills switched, and the names that really changed, so a caller can undo. */
+function switchSkills(settings: ServerSettings, change: SkillSwitchChange) {
+  const { projectId, enabled } = change;
+  const entry = projectId === undefined ? undefined : settings.projectSettingsOverrides[projectId];
+  const lower = (name: string) => name.toLowerCase();
+  const everywhere = new Set(settings.disabledSkills.map(lower));
+  const current = new Set(
+    (projectId === undefined
+      ? settings.disabledSkills
+      : mergeProjectDisabledSkills(settings.disabledSkills, entry?.disabledSkills)
+    ).map(lower),
+  );
+  const changed = [...new Map(change.names.map((name) => [lower(name), name])).values()].filter(
+    (name) => current.has(lower(name)) === enabled,
+  );
+  if (changed.length === 0) return { settings, changed };
+  const touched = new Set(changed.map(lower));
+  if (projectId === undefined) {
+    const kept = settings.disabledSkills.filter((name) => !touched.has(lower(name)));
+    const disabledSkills = enabled ? kept : [...kept, ...changed].toSorted();
+    return { settings: { ...settings, disabledSkills }, changed };
+  }
+  const own = Object.fromEntries(
+    Object.entries(entry?.disabledSkills ?? {}).filter(([name]) => !touched.has(lower(name))),
+  );
+  for (const name of changed) {
+    // A project that agrees with the environment keeps no switch of its own.
+    if (everywhere.has(lower(name)) === enabled) own[name] = !enabled;
+  }
+  return {
+    settings: {
+      ...settings,
+      projectSettingsOverrides: {
+        ...settings.projectSettingsOverrides,
+        [projectId]: { ...entry, disabledSkills: own },
+      },
+    },
+    changed,
+  };
+}
+
 const secretProviderConfigGuards = new Map(
   secretProviderDefinitions.definitions.map((definition) => [
     definition.kind as string,
@@ -385,6 +435,11 @@ export class ServerSettingsService extends Context.Service<
       server: McpServerProjectOverride | null,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Switches skills on the latest settings, and returns the names that changed. */
+    readonly updateSkillSwitches: (
+      change: SkillSwitchChange,
+    ) => Effect.Effect<ReadonlyArray<string>, ServerSettingsError>;
+
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | ServerSettingsError, R>;
@@ -454,6 +509,17 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings((currentSettings) =>
         Effect.succeed(setProjectMcpServer(currentSettings, projectId, name, server)),
       ),
+    updateSkillSwitches: (change) =>
+      Effect.suspend(() => {
+        let changed: ReadonlyArray<string> = [];
+        return updateTestSettings((currentSettings) =>
+          Effect.sync(() => {
+            const next = switchSkills(currentSettings, change);
+            changed = next.changed;
+            return next.settings;
+          }),
+        ).pipe(Effect.map(() => changed));
+      }),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
     streamChanges: Stream.empty,
@@ -1766,6 +1832,17 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings({}, (current) =>
         Effect.succeed(setProjectMcpServer(current, projectId, name, server)),
       ),
+    updateSkillSwitches: (change) =>
+      Effect.suspend(() => {
+        let changed: ReadonlyArray<string> = [];
+        return updateAndPersistSettings({}, (current) =>
+          Effect.sync(() => {
+            const next = switchSkills(current, change);
+            changed = next.changed;
+            return next.settings;
+          }),
+        ).pipe(Effect.map(() => changed));
+      }),
     withSettingsSnapshot,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);

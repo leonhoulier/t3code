@@ -1403,7 +1403,7 @@ const layerMakeServer = Layer.unwrap(
         ),
       ),
       Layer.provideMerge(AgentMcpServers.layer),
-      Layer.provideMerge(SkillLibrary.layer),
+      Layer.provideMerge(SkillLibrary.layer.pipe(Layer.provide(ProcessRunner.layer))),
       Layer.provideMerge(McpServerIcons.layer),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
       Layer.provide(layerActivation),

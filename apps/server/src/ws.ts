@@ -3629,6 +3629,19 @@ export const layerWsRpc = (
           providerRegistry.getProviders.pipe(Effect.flatMap(skillLibrary.list)),
         [WS_METHODS.skillLibraryLink]: (input) => skillLibrary.link(input),
         [WS_METHODS.skillLibraryUnlink]: (input) => skillLibrary.unlink(input),
+        [WS_METHODS.skillLibraryUsage]: () =>
+          providerRegistry.getProviders.pipe(Effect.flatMap(skillLibrary.usage)),
+        [WS_METHODS.skillLibrarySetSwitches]: (input) =>
+          serverSettings.updateSkillSwitches(input).pipe(Effect.map((changed) => ({ changed }))),
+        [WS_METHODS.skillLibraryUninstall]: (input) => skillLibrary.uninstall(input),
+        [WS_METHODS.skillLibraryDocuments]: (input) => skillLibrary.documents(input),
+        [WS_METHODS.skillLibraryExport]: (input) => skillLibrary.exportCopy(input),
+        [WS_METHODS.skillLibraryInstall]: (input) => skillLibrary.install(input),
+        [WS_METHODS.skillLibraryBin]: () => skillLibrary.bin,
+        [WS_METHODS.skillLibraryRestore]: (input) => skillLibrary.restore(input),
+        [WS_METHODS.skillLibrarySave]: (input) => skillLibrary.save(input),
+        [WS_METHODS.skillLibrarySetSource]: (input) => skillLibrary.setSource(input),
+        [WS_METHODS.skillLibraryCheckUpdates]: () => skillLibrary.checkUpdates,
         [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
           const thread =
             input.threadId === undefined

@@ -255,7 +255,7 @@ const projectServerEntry = Effect.fn("EnvironmentToolkit.projectServerEntry")(fu
   return { enabled: server.enabled ?? true } satisfies McpServerProjectOverride;
 });
 
-const requireProject = Effect.fn("EnvironmentToolkit.requireProject")(function* (
+export const requireProject = Effect.fn("EnvironmentToolkit.requireProject")(function* (
   projectId: ProjectId,
 ) {
   const projects = yield* Project.ProjectService;
@@ -290,7 +290,7 @@ const machine = Effect.gen(function* () {
   };
 });
 
-const access = Effect.gen(function* () {
+export const access = Effect.gen(function* () {
   const context = yield* readCaller();
   const environment = yield* Environment.ServerEnvironment;
   const descriptor = yield* environment.getDescriptor;

@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { repoLabel } from "./skillRepoLabel.ts";
+import { cloneableUrl, originUrl, parseSource, repoLabel } from "./skillRepoLabel.ts";
 
 const config = (url: string) => `[core]\n\tbare = false\n[remote "origin"]\n\turl = ${url}\n`;
+const labelOf = (gitConfig: string) => {
+  const url = originUrl(gitConfig);
+  return url === undefined ? undefined : repoLabel(url);
+};
 
 describe("repoLabel", () => {
   it("names a repository the same however it was cloned", () => {
@@ -11,9 +15,9 @@ describe("repoLabel", () => {
       "git@github.com:garrytan/gstack.git",
       "ssh://git@github.com:22/garrytan/gstack",
     ]) {
-      expect(repoLabel(config(url))).toBe("garrytan/gstack");
+      expect(labelOf(config(url))).toBe("garrytan/gstack");
     }
-    expect(repoLabel(config("https://gitlab.example.com/team/skills.git"))).toBe(
+    expect(labelOf(config("https://gitlab.example.com/team/skills.git"))).toBe(
       "gitlab.example.com/team/skills",
     );
   });
@@ -25,7 +29,7 @@ describe("repoLabel", () => {
       "https://user:p@s3cret@github.com/owner/repo",
       "https://github.com/owner/repo.git?token=s3cret",
     ]) {
-      expect(repoLabel(config(url))).toBe("owner/repo");
+      expect(labelOf(config(url))).toBe("owner/repo");
     }
   });
 
@@ -39,14 +43,43 @@ describe("repoLabel", () => {
       // Continued on a second line, which git joins.
       "https://s3cret\\\n@github.com/owner/repo",
     ]) {
-      expect(repoLabel(config(url)) ?? "").not.toContain("s3cret");
+      expect(labelOf(config(url)) ?? "").not.toContain("s3cret");
     }
   });
 
   it("shows only the folder name of a local remote, and nothing without an origin", () => {
-    expect(repoLabel(config("/Users/me/private/skills.git"))).toBe("skills");
-    expect(repoLabel(config("/Users/me/My Skills/repo.git"))).toBe("repo");
-    expect(repoLabel("[core]\n")).toBeUndefined();
-    expect(repoLabel('# [remote "origin"]\n\turl = https://github.com/a/b\n')).toBeUndefined();
+    expect(labelOf(config("/Users/me/private/skills.git"))).toBe("skills");
+    expect(labelOf(config("/Users/me/My Skills/repo.git"))).toBe("repo");
+    expect(labelOf("[core]\n")).toBeUndefined();
+    expect(labelOf('# [remote "origin"]\n\turl = https://github.com/a/b\n')).toBeUndefined();
+  });
+});
+
+describe("cloneableUrl", () => {
+  it("accepts only https and ssh addresses that cannot name a program or an option", () => {
+    for (const url of ["https://github.com/a/b", "ssh://git@host/a/b", "git@github.com:a/b.git"]) {
+      expect(cloneableUrl(url)).toBe(url);
+    }
+    for (const url of [
+      "ext::sh -c id",
+      "git::https://github.com/a/b",
+      "file:///etc",
+      "http://github.com/a/b",
+      "--upload-pack=id",
+      "ssh://-oProxyCommand=id/a",
+      "/Users/me/repo",
+    ]) {
+      expect(cloneableUrl(url)).toBeUndefined();
+    }
+  });
+});
+
+describe("parseSource", () => {
+  it("reads a GitHub shorthand and refuses an address carrying a login", () => {
+    expect(parseSource(" owner/repo ")).toBe("https://github.com/owner/repo");
+    expect(parseSource("git@github.com:owner/repo")).toBe("git@github.com:owner/repo");
+    expect(parseSource("https://token@github.com/owner/repo")).toBeUndefined();
+    expect(parseSource("./relative")).toBeUndefined();
+    expect(parseSource("not a repository")).toBeUndefined();
   });
 });

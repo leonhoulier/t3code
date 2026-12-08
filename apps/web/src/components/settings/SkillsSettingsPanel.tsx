@@ -1,34 +1,57 @@
-import type { EnvironmentId, SkillCopy, SkillLibraryAgent, SkillSummary } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
-import { T, useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { AuthSettingsWriteScope, type EnvironmentId, type SkillBinEntry } from "@t3tools/contracts";
+import { mergeProjectDisabledSkills } from "@t3tools/shared/projectSettings";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { T, useGT, useMessages, Var } from "gt-react";
+import { useContext, useState, type FormEvent, type ReactNode } from "react";
 
-import { ensureLocalApi } from "../../localApi";
+import { useNowMinute } from "../../hooks/useNowMinute";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatEnvironmentQueryError, useEnvironmentQuery } from "../../state/query";
+import { useManagedPolicy } from "../../state/managedPolicy";
 import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { Badge } from "../ui/badge";
+import { formatRelativeTimeLabel } from "../../timestampFormat";
 import { Button } from "../ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
 import { Input } from "../ui/input";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+import { DeviceTable, useDeviceLists, useOtherDevices, useSkillCopy } from "./SkillDevices";
+import { SkillPage } from "./SkillPage";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
-  agentsAlsoReading,
-  agentsLosing,
-  distinctSources,
   filterSkills,
   groupSkills,
-  skillVersions,
+  namesToSwitchOff,
+  settledHistory,
+  sortByUsage,
+  trimCandidates,
+  usageBySkill,
   type SkillFilter,
-  type SkillGroup,
+  type SkillUpdateState,
 } from "./skillsSettings.logic";
-
-const PAGE_SIZE = 50;
+import {
+  PAGE_SIZE,
+  SkillGroupRows,
+  SkillRows,
+  SkillTable,
+  UnusedSkills,
+  type SkillTableContext,
+  type SourceTarget,
+} from "./SkillsTable";
+import { useSkillActions } from "./useSkillActions";
 
 /** Settings → Skills: the environment's skills, which agents read each, and where copies differ. */
 export function SkillsSettingsPanel() {
@@ -64,18 +87,90 @@ function SkillAccess({ environmentId }: { readonly environmentId: EnvironmentId 
 
 function SkillList({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
+  const m = useMessages();
+  const locale = useFormattingLocale();
+  const nowMs = Date.parse(`${useNowMinute()}:00.000Z`);
   const query = useEnvironmentQuery(
     serverEnvironment.skillLibrary({ environmentId, input: {} }),
-    useMessages(),
+    m,
   );
+  const usageQuery = useEnvironmentQuery(
+    serverEnvironment.skillLibraryUsage({ environmentId, input: {} }),
+    m,
+  );
+  const binQuery = useEnvironmentQuery(
+    serverEnvironment.skillLibraryBin({ environmentId, input: {} }),
+    m,
+  );
+  const checkUpdates = useAtomCommand(serverEnvironment.skillLibraryCheckUpdates, {
+    reportFailure: false,
+  });
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<SkillFilter>("all");
-  const [grouped, setGrouped] = useState(true);
+  const [grouped, setGrouped] = useState(false);
   const [limit, setLimit] = useState(PAGE_SIZE);
+  const [updates, setUpdates] = useState<ReadonlyMap<string, SkillUpdateState> | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [showRemoved, setShowRemoved] = useState(false);
+  const [sourceTarget, setSourceTarget] = useState<SourceTarget | null>(null);
+  const registry = useContext(RegistryContext);
+  const others = useOtherDevices(environmentId);
+  const refresh = () => {
+    query.refresh();
+    usageQuery.refresh();
+    binQuery.refresh();
+    for (const device of others) {
+      registry.refresh(
+        serverEnvironment.skillLibrary({ environmentId: device.environmentId, input: {} }),
+      );
+    }
+  };
+  const { scope, environment } = useSettingsScope();
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const canWriteSettings = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
+  const policy = useManagedPolicy(environmentId);
+  // With a project picked, the switches are that project's own.
+  const projectIds =
+    scope.kind === "project" || scope.kind === "checkout"
+      ? scope.members
+          .filter((member) => member.environmentId === environmentId)
+          .map((member) => member.id)
+      : null;
+  const disabled =
+    settings === null
+      ? []
+      : projectIds === null
+        ? [settings.disabledSkills]
+        : projectIds.map((id) =>
+            mergeProjectDisabledSkills(
+              settings.disabledSkills,
+              settings.projectSettingsOverrides[id]?.disabledSkills,
+            ),
+          );
+  const switchesBlocked =
+    settings === null
+      ? gt`Reading this environment's settings`
+      : !canWriteSettings
+        ? gt`This connection lacks permission to change settings on the selected environment.`
+        : policy?.lockedSettings.includes("disabledSkills")
+          ? gt`Managed by ${{ organization: policy.organization }}.`
+          : projectIds?.length === 0
+            ? gt`This project isn't on this environment.`
+            : undefined;
+  const actions = useSkillActions(environmentId, projectIds, refresh);
+  const [reading, setReading] = useState<string | null>(null);
+  const [acrossDevices, setAcrossDevices] = useState(false);
+  const here = { environmentId, label: environment?.label ?? gt`This device` };
+  const showDevices = acrossDevices && others.length > 0;
+  const deviceLists = useDeviceLists([here, ...others]);
+  const copy = useSkillCopy(refresh);
   const data = query.data;
   const agents = data?.agents ?? [];
-  const filterLabels: Record<SkillFilter, string> = {
+  const usage = usageBySkill(usageQuery.data);
+  const filterLabels: Partial<Record<SkillFilter, string>> = {
     all: gt`All skills`,
+    off: gt`Turned off`,
+    ...(updates === null ? {} : { outdated: gt`Differs from source` }),
     missing: gt`Missing from an agent`,
     every: gt`In every agent`,
     differ: gt`Copies differ`,
@@ -84,17 +179,119 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
     ),
   };
 
-  const items = data?.skills ?? [];
-  const shown = data === null ? [] : filterSkills(items, agents, filter, search);
-  const row = (skill: SkillSummary) => (
-    <SkillRow
-      key={skill.name}
-      environmentId={environmentId}
-      skill={skill}
-      agents={agents}
-      onChanged={query.refresh}
-    />
-  );
+  // Until usage is read the list stays by name, so it only reorders once.
+  const items =
+    usageQuery.data === null ? (data?.skills ?? []) : sortByUsage(data?.skills ?? [], usage);
+  const shown =
+    data === null
+      ? []
+      : filterSkills(items, agents, filter, search, updates ?? new Map(), disabled);
+  const idle =
+    switchesBlocked === undefined
+      ? trimCandidates(items, agents, usageQuery.data, disabled, nowMs)
+      : [];
+  const table: SkillTableContext = {
+    environmentId,
+    agents,
+    usage: usageQuery.data === null ? null : usage,
+    updates,
+    nowMs,
+    disabled,
+    switchesBlocked,
+    actions,
+    onRead: (skill) => {
+      // A thread may have edited it since it was last read.
+      registry.refresh(
+        serverEnvironment.skillLibraryDocuments({ environmentId, input: { name: skill.name } }),
+      );
+      setReading(skill.name);
+    },
+    // A device whose skills couldn't be read has nowhere to copy to.
+    devices: deviceLists.slice(1).filter((device) => device.list !== null),
+    onCopy: (skill, device) => {
+      const target = deviceLists.find((entry) => entry.environmentId === device.environmentId);
+      if (target !== undefined) void copy.start(skill, here, target);
+    },
+    onSetSource: setSourceTarget,
+    onChanged: refresh,
+  };
+  const searching = search.trim() !== "";
+  const { groups, loose } = grouped
+    ? groupSkills(shown, items, usage)
+    : { groups: [], loose: shown };
+  // Without any history, nothing can be told apart as unused.
+  const split = (usageQuery.data?.history.length ?? 0) > 0;
+  const used = split ? loose.filter((skill) => usage.has(skill.name)) : loose;
+  const unused = split ? loose.filter((skill) => !usage.has(skill.name)) : [];
+
+  const check = async () => {
+    setChecking(true);
+    const result = await checkUpdates({ environmentId, input: {} });
+    setChecking(false);
+    if (result._tag === "Failure") {
+      toastManager.add({
+        type: "error",
+        title: gt`Couldn't check for updates`,
+        description: formatEnvironmentQueryError(result.cause, m),
+      });
+      return;
+    }
+    const states = new Map(result.value.results.map((entry) => [entry.name, entry.state]));
+    setUpdates(states);
+    const count = (state: SkillUpdateState) =>
+      result.value.results.filter((entry) => entry.state === state).length;
+    toastManager.add({
+      type: "info",
+      title:
+        states.size === 0
+          ? gt`No skill names a source to check`
+          : gt`${{ differs: count("differs") }} of ${{ total: states.size }} differ from their source`,
+      description:
+        states.size === 0
+          ? gt`Set one from a skill's menu.`
+          : count("unreachable") > 0
+            ? gt`${{ count: count("unreachable") }} couldn't be reached.`
+            : undefined,
+    });
+  };
+
+  const day = new Intl.DateTimeFormat(locale, { day: "numeric", month: "short" });
+  const history = (usageQuery.data?.history ?? [])
+    .map((entry) => {
+      const agent = agents.find((candidate) => candidate.driver === entry.driver)?.label;
+      const since = day.format(new Date(entry.since));
+      return entry.estimated
+        ? gt`${{ agent }} since ${{ since }} (estimated from the skill files it opens)`
+        : gt`${{ agent }} since ${{ since }}`;
+    })
+    .join(", ");
+  // Every history Trim goes by reaches back at least this far.
+  const recordedSince = settledHistory(usageQuery.data, nowMs)
+    .map((entry) => entry.since)
+    .toSorted()
+    .at(-1);
+  const trim = () => {
+    if (recordedSince === undefined) return;
+    void actions.trim(idle, namesToSwitchOff(idle, items), day.format(new Date(recordedSince)));
+  };
+  const usageNote =
+    history === ""
+      ? gt`No session history found, so skills are listed by name.`
+      : gt`Most used first, counted from session history: ${{ history }}.`;
+  const status: ReactNode =
+    usageQuery.data !== null ? (
+      history === "" ? (
+        usageNote
+      ) : undefined
+    ) : usageQuery.error === null ? (
+      <span className="inline-flex items-center gap-2" role="status">
+        <Spinner size="sm" tone="muted" />
+        <T>Reading session history to sort by use. The first time can take a few minutes.</T>
+      </span>
+    ) : (
+      gt`Couldn't read session history, so skills are listed by name.`
+    );
+  const removed = binQuery.data ?? [];
 
   return (
     <SettingsPageContainer>
@@ -102,15 +299,43 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
         id="skills"
         title={gt`Skills`}
         description={
-          <T>
-            Skills in your agents' home folders. Adding one to an agent creates a link and never
-            replaces a file.
-          </T>
+          projectIds === null ? (
+            <T>
+              Add links a skill into an agent's folder. The switch hides it from Claude, Codex and
+              OpenCode sessions started from T3 Code, without editing their files.
+            </T>
+          ) : (
+            <T>
+              The switches here are for <Var>{scope.label}</Var> only. They hide skills from Claude,
+              Codex and OpenCode sessions started from T3 Code.
+            </T>
+          )
         }
         headerAction={
-          <Button variant="outline" size="sm" disabled={query.isPending} onClick={query.refresh}>
-            <T>Rescan</T>
-          </Button>
+          <div className="flex flex-wrap justify-end gap-2">
+            {removed.length > 0 ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-expanded={showRemoved}
+                onClick={() => setShowRemoved(!showRemoved)}
+              >
+                {gt`Removed (${{ count: removed.length }})`}
+              </Button>
+            ) : null}
+            {idle.length > 0 && recordedSince !== undefined ? (
+              <Button variant="outline" size="sm" onClick={trim}>
+                {gt`Trim unused (${{ count: idle.length }})`}
+              </Button>
+            ) : null}
+            <Button variant="outline" size="sm" disabled={checking} onClick={() => void check()}>
+              {checking ? <Spinner size="sm" tone="muted" /> : null}
+              <T>Check for updates</T>
+            </Button>
+            <Button variant="outline" size="sm" disabled={query.isPending} onClick={refresh}>
+              <T>Rescan</T>
+            </Button>
+          </div>
         }
       >
         {data === null ? (
@@ -134,347 +359,270 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
         ) : (
           <>
             <SettingsRow
-              title={gt`${{ shown: shown.length }} of ${{ total: items.length }} skills`}
+              title={
+                showDevices
+                  ? gt`${{ count: deviceLists.length }} devices`
+                  : gt`${{ shown: shown.length }} of ${{ total: items.length }} skills`
+              }
+              description={status}
               control={
                 <div className="flex flex-wrap gap-2">
+                  {others.length > 0 ? (
+                    <Select
+                      value={showDevices ? "all" : "here"}
+                      onValueChange={(value) => {
+                        if (value === null) return;
+                        setAcrossDevices(value === "all");
+                        setLimit(PAGE_SIZE);
+                      }}
+                    >
+                      <SelectTrigger aria-label={gt`Devices`} className="w-auto" size="sm">
+                        <SelectValue>
+                          {showDevices ? gt`Across devices` : gt`This device`}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        <SelectItem value="here">{gt`This device`}</SelectItem>
+                        <SelectItem value="all">{gt`Across devices`}</SelectItem>
+                      </SelectPopup>
+                    </Select>
+                  ) : null}
                   <Input
                     aria-label={gt`Search skills`}
                     placeholder={gt`Search skills`}
                     size="sm"
-                    className="w-40"
+                    className="w-32"
                     value={search}
                     onChange={(event) => {
                       setSearch(event.target.value);
                       setLimit(PAGE_SIZE);
                     }}
                   />
-                  <Select
-                    value={filter}
-                    onValueChange={(value) => {
-                      if (value === null) return;
-                      setFilter(value as SkillFilter);
-                      setLimit(PAGE_SIZE);
-                    }}
-                  >
-                    <SelectTrigger aria-label={gt`Show`} className="w-auto min-w-40" size="sm">
-                      <SelectValue>{filterLabels[filter]}</SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      {Object.entries(filterLabels).map(([value, label]) => (
-                        <SelectItem key={value} value={value}>
-                          {label}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                  <Select
-                    value={grouped ? "source" : "none"}
-                    onValueChange={(value) => {
-                      if (value === null) return;
-                      setGrouped(value === "source");
-                      setLimit(PAGE_SIZE);
-                    }}
-                  >
-                    <SelectTrigger aria-label={gt`Group by`} className="w-auto min-w-32" size="sm">
-                      <SelectValue>{grouped ? gt`By source` : gt`Not grouped`}</SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      <SelectItem value="source">{gt`By source`}</SelectItem>
-                      <SelectItem value="none">{gt`Not grouped`}</SelectItem>
-                    </SelectPopup>
-                  </Select>
+                  {showDevices ? null : (
+                    <>
+                      <Select
+                        value={filter}
+                        onValueChange={(value) => {
+                          if (value === null) return;
+                          setFilter(value as SkillFilter);
+                          setLimit(PAGE_SIZE);
+                        }}
+                      >
+                        <SelectTrigger aria-label={gt`Show`} className="w-auto min-w-28" size="sm">
+                          <SelectValue>{filterLabels[filter]}</SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup>
+                          {Object.entries(filterLabels).map(([value, label]) => (
+                            <SelectItem key={value} value={value}>
+                              {label}
+                            </SelectItem>
+                          ))}
+                        </SelectPopup>
+                      </Select>
+                      <Select
+                        value={grouped ? "source" : "none"}
+                        onValueChange={(value) => {
+                          if (value === null) return;
+                          setGrouped(value === "source");
+                          setLimit(PAGE_SIZE);
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={gt`Group by`}
+                          className="w-auto min-w-28"
+                          size="sm"
+                        >
+                          <SelectValue>{grouped ? gt`By source` : gt`Not grouped`}</SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup>
+                          <SelectItem value="none">{gt`Not grouped`}</SelectItem>
+                          <SelectItem value="source">{gt`By source`}</SelectItem>
+                        </SelectPopup>
+                      </Select>
+                    </>
+                  )}
                 </div>
               }
             />
-            {grouped ? (
-              groupSkills(shown, items).map((group) => (
-                <SkillGroupRows
-                  // Starting or ending a search forgets what was opened or closed by hand.
-                  key={`${group.id}:${search.trim() !== ""}`}
-                  group={group}
-                  agents={agents}
-                  // A search is looking for particular skills, so show them.
-                  openByDefault={search.trim() !== ""}
-                  row={row}
-                />
-              ))
+            {showDevices ? (
+              <DeviceTable
+                devices={deviceLists}
+                search={search}
+                limit={limit}
+                onMore={() => setLimit(limit + PAGE_SIZE)}
+                onCopy={(skill, from, to) => void copy.start(skill, from, to)}
+              />
             ) : (
-              <SkillPage items={shown} limit={limit} onMore={setLimit} row={row} />
+              <SkillTable agents={agents} usageNote={usageNote}>
+                {groups.map((group) => (
+                  <SkillGroupRows
+                    // Starting or ending a search forgets what was opened or closed by hand.
+                    key={`${group.id}:${searching}`}
+                    group={group}
+                    // A search is looking for particular skills, so show them.
+                    openByDefault={searching}
+                    table={table}
+                  />
+                ))}
+                <SkillRows items={used} limit={limit} onMore={setLimit} table={table} />
+                {unused.length === 0 ? null : (
+                  <UnusedSkills
+                    key={`${filter}:${searching}`}
+                    items={unused}
+                    // Narrowing the list is asking for these too.
+                    openByDefault={
+                      searching || filter !== "all" || used.length + groups.length === 0
+                    }
+                    table={table}
+                  />
+                )}
+              </SkillTable>
             )}
           </>
         )}
       </SettingsSection>
+      {showRemoved && removed.length > 0 ? (
+        <RemovedSkills entries={removed} nowMs={nowMs} onRestore={actions.restore} />
+      ) : null}
+      <SkillPage
+        environmentId={environmentId}
+        skill={data?.skills.find((skill) => skill.name === reading) ?? null}
+        onClose={() => setReading(null)}
+        onImprove={(skill) => void actions.improve(skill)}
+        onSave={actions.save}
+      />
+      {copy.dialog}
+      <SourceDialog
+        key={sourceTarget?.names.join("/") ?? ""}
+        environmentId={environmentId}
+        target={sourceTarget}
+        onClose={() => setSourceTarget(null)}
+        onSaved={() => {
+          // What was checked against the old source no longer says anything.
+          setUpdates(null);
+          setFilter("all");
+          refresh();
+        }}
+      />
     </SettingsPageContainer>
   );
 }
 
-function SkillPage({
-  items,
-  limit,
-  onMore,
-  row,
+function RemovedSkills({
+  entries,
+  nowMs,
+  onRestore,
 }: {
-  readonly items: ReadonlyArray<SkillSummary>;
-  readonly limit: number;
-  readonly onMore: (limit: number) => void;
-  readonly row: (skill: SkillSummary) => ReactNode;
-}) {
-  const gt = useGT();
-  return (
-    <>
-      {items.slice(0, limit).map(row)}
-      {items.length > limit ? (
-        <SettingsRow
-          title={gt`${{ hidden: items.length - limit }} more`}
-          control={
-            <Button variant="outline" size="sm" onClick={() => onMore(limit + PAGE_SIZE)}>
-              <T>Show more</T>
-            </Button>
-          }
-        />
-      ) : null}
-    </>
-  );
-}
-
-function SkillGroupRows({
-  group,
-  agents,
-  openByDefault,
-  row,
-}: {
-  readonly group: SkillGroup;
-  readonly agents: ReadonlyArray<SkillLibraryAgent>;
-  readonly openByDefault: boolean;
-  readonly row: (skill: SkillSummary) => ReactNode;
-}) {
-  const gt = useGT();
-  const [toggled, setToggled] = useState<boolean | null>(null);
-  const [limit, setLimit] = useState(PAGE_SIZE);
-  const open = toggled ?? openByDefault;
-  const title =
-    group.kind === "family"
-      ? `${group.label}-…`
-      : group.kind === "other"
-        ? gt`Everything else`
-        : group.label;
-  const authors = group.authors.join(", ");
-  const origin = {
-    repo: gt`Repository`,
-    author: gt`Author`,
-    family: authors ? gt`Grouped by name · some by ${{ authors }}` : gt`Grouped by name`,
-    other: gt`No repository or author found`,
-  }[group.kind];
-  const coverage = agents
-    .map((agent) => {
-      const count = group.items.filter((item) =>
-        item.readBy.some((reader) => reader.driver === agent.driver),
-      ).length;
-      return `${agent.label} ${count}`;
-    })
-    .join(" · ");
-  return (
-    <>
-      <SettingsRow
-        title={
-          <button
-            type="button"
-            aria-expanded={open}
-            className="inline-flex items-center gap-2 font-semibold"
-            onClick={() => setToggled(!open)}
-          >
-            {open ? (
-              <ChevronDownIcon className="size-4" />
-            ) : (
-              <ChevronRightIcon className="size-4" />
-            )}
-            {title}
-            <Badge variant="outline" size="sm">
-              {group.items.length}
-            </Badge>
-          </button>
-        }
-        description={origin}
-        control={<span className="text-xs text-muted-foreground">{coverage}</span>}
-      />
-      {open ? <SkillPage items={group.items} limit={limit} onMore={setLimit} row={row} /> : null}
-    </>
-  );
-}
-
-function SkillRow({
-  environmentId,
-  skill,
-  agents,
-  onChanged,
-}: {
-  readonly environmentId: EnvironmentId;
-  readonly skill: SkillSummary;
-  readonly agents: ReadonlyArray<SkillLibraryAgent>;
-  readonly onChanged: () => void;
+  readonly entries: ReadonlyArray<SkillBinEntry>;
+  readonly nowMs: number;
+  readonly onRestore: (id: string) => Promise<void>;
 }) {
   const gt = useGT();
   const m = useMessages();
-  const link = useAtomCommand(serverEnvironment.skillLibraryLink, { reportFailure: false });
-  const unlink = useAtomCommand(serverEnvironment.skillLibraryUnlink, { reportFailure: false });
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const versions = skillVersions(skill);
-  const sources = distinctSources(skill);
-  const otherNames = [...new Set(skill.copies.map((copy) => copy.name))]
-    .filter((name) => name !== skill.name)
-    .join(", ");
-  const label = (agent: SkillLibraryAgent) => {
-    const reader = skill.readBy.find((entry) => entry.driver === agent.driver);
-    const plugin = reader?.elsewhere?.plugin;
-    if (reader === undefined) return agent.label;
-    if (reader.folders > 1) {
-      return gt`${{ agent: agent.label }} (${{ count: reader.folders }} copies)`;
-    }
-    if (reader.folders === 1) return agent.label;
-    if (plugin !== undefined) return gt`${{ agent: agent.label }} (${{ plugin }} plugin)`;
-    return reader.elsewhere ? gt`${{ agent: agent.label }} (its own copy)` : agent.label;
-  };
-  const reading = agents.filter((agent) =>
-    skill.readBy.some((entry) => entry.driver === agent.driver),
-  );
-  const missing = agents.filter((agent) => !reading.includes(agent));
-  const versionName = (copy: SkillCopy) => {
-    if (copy.version === undefined) return gt`not compared`;
-    return versions.size > 1 ? gt`version ${{ letter: versions.get(copy.version) ?? "?" }}` : "";
-  };
-
-  const run = async (
-    failure: string,
-    command: () => ReturnType<typeof link> | ReturnType<typeof unlink>,
-  ) => {
-    setBusy(true);
-    const result = await command();
-    setBusy(false);
-    if (result._tag === "Failure") {
-      toastManager.add({
-        type: "error",
-        title: failure,
-        description: formatEnvironmentQueryError(result.cause, m),
-      });
-    }
-    onChanged();
-  };
-  const remove = async (copy: SkillCopy) => {
-    const losing = agentsLosing(skill, copy, agents)
-      .map((agent) => agent.label)
-      .join(", ");
-    const confirmed = await ensureLocalApi().dialogs.confirm(
-      losing === ""
-        ? gt`Remove the link at ${{ path: copy.path }}? The skill's files are kept.`
-        : gt`Remove the link at ${{ path: copy.path }}? This removes the skill from ${{ agents: losing }}. Its files are kept.`,
-      { variant: "destructive" },
-    );
-    if (!confirmed) return;
-    await run(gt`Couldn't remove the link`, () =>
-      unlink({ environmentId, input: { name: copy.name, path: copy.path } }),
-    );
-  };
-  const linkHint = (agent: SkillLibraryAgent) => {
-    const others = agentsAlsoReading(agent, missing)
-      .map((other) => other.label)
-      .join(", ");
-    return others === ""
-      ? gt`Adds a link in ${{ folder: agent.linkFolder }}`
-      : gt`Adds a link in ${{ folder: agent.linkFolder }}, which also adds it to ${{ agents: others }}`;
-  };
-  const add = (agent: SkillLibraryAgent, source: SkillCopy) =>
-    run(gt`Couldn't add ${{ skill: source.name }} to ${{ agent: agent.label }}`, () =>
-      link({
-        environmentId,
-        input: { name: source.name, driver: agent.driver, from: source.path },
-      }),
-    );
-
   return (
-    <SettingsRow
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          {skill.name}
-          {versions.size > 1 ? (
-            <Badge variant="warning" size="sm">
-              {gt`${{ count: versions.size }} versions`}
-            </Badge>
-          ) : skill.copies.some((copy) => copy.version === undefined) ? (
-            <Badge variant="outline" size="sm">
-              <T>Not compared</T>
-            </Badge>
-          ) : null}
-        </span>
-      }
-      description={skill.description}
-      status={
-        <span>
-          {reading.length === 0
-            ? gt`No enabled agent has it`
-            : gt`In ${{ agents: reading.map(label).join(", ") }}`}
-          {otherNames ? ` · ${gt`also installed as ${{ names: otherNames }}`}` : ""}
-        </span>
-      }
-      control={
-        <div className="flex flex-wrap gap-2">
-          {missing.map((agent) =>
-            sources.length === 1 ? (
-              <Button
-                key={agent.driver}
-                variant="outline"
-                size="sm"
-                title={linkHint(agent)}
-                disabled={busy}
-                onClick={() => void add(agent, sources[0]!)}
-              >
-                {gt`Add to ${{ agent: agent.label }}`}
-              </Button>
-            ) : (
-              <Menu key={agent.driver}>
-                <MenuTrigger
-                  render={
-                    <Button variant="outline" size="sm" title={linkHint(agent)} disabled={busy} />
-                  }
-                >
-                  {gt`Add to ${{ agent: agent.label }}`}
-                  <ChevronDownIcon />
-                </MenuTrigger>
-                <MenuPopup>
-                  {sources.map((source) => (
-                    <MenuItem key={source.path} onClick={() => void add(agent, source)}>
-                      {[source.path, versionName(source)].filter(Boolean).join(" · ")}
-                    </MenuItem>
-                  ))}
-                </MenuPopup>
-              </Menu>
-            ),
-          )}
-          <Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
-            {gt`Folders (${{ count: skill.copies.length }})`}
-          </Button>
-        </div>
+    <SettingsSection
+      title={gt`Removed skills`}
+      description={
+        <T>Kept in T3 Code's data folder on this environment until you put them back.</T>
       }
     >
-      {open ? (
-        <ul className="space-y-2 pt-2 text-xs text-muted-foreground">
-          {skill.copies.map((copy) => (
-            <li key={copy.path} className="flex flex-wrap items-center gap-x-2">
-              <code className="break-all">{copy.path}</code>
-              {copy.linkTarget === undefined ? null : (
-                <code className="break-all">→ {copy.linkTarget}</code>
-              )}
-              <span>{versionName(copy)}</span>
-              {copy.removable ? (
-                <Button variant="ghost" size="sm" disabled={busy} onClick={() => void remove(copy)}>
-                  <T>Remove link</T>
-                </Button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </SettingsRow>
+      {entries.map((entry) => (
+        <SettingsRow
+          key={entry.id}
+          title={
+            entry.names.length > 4
+              ? gt`${{ names: entry.names.slice(0, 4).join(", ") }} and ${{ count: entry.names.length - 4 }} more`
+              : entry.names.join(", ")
+          }
+          description={formatRelativeTimeLabel(entry.removedAt, nowMs, m)}
+          control={
+            <Button variant="outline" size="sm" onClick={() => void onRestore(entry.id)}>
+              <T>Put back</T>
+            </Button>
+          }
+        />
+      ))}
+    </SettingsSection>
+  );
+}
+
+function SourceDialog({
+  environmentId,
+  target,
+  onClose,
+  onSaved,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly target: SourceTarget | null;
+  readonly onClose: () => void;
+  readonly onSaved: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const setSource = useAtomCommand(serverEnvironment.skillLibrarySetSource, {
+    reportFailure: false,
+  });
+  const [url, setUrl] = useState(target?.current ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (target === null) return;
+    setSaving(true);
+    const result = await setSource({
+      environmentId,
+      input: { names: target.names as [string, ...Array<string>], url },
+    });
+    setSaving(false);
+    if (result._tag === "Failure") {
+      setError(formatEnvironmentQueryError(result.cause, m));
+      return;
+    }
+    onClose();
+    onSaved();
+  };
+  return (
+    <Dialog open={target !== null} onOpenChange={(open) => (open ? undefined : onClose())}>
+      <DialogPopup>
+        <form onSubmit={(event) => void save(event)}>
+          <DialogHeader>
+            <DialogTitle>
+              <T>Where did it come from?</T>
+            </DialogTitle>
+            <DialogDescription>
+              {target?.names.length === 1
+                ? gt`The repository ${{ skill: target.names[0] }} came from: owner/repo, or an https or ssh address. Leave it empty to forget it.`
+                : gt`The repository these ${{ count: target?.names.length ?? 0 }} skills came from: owner/repo, or an https or ssh address. Leave it empty to forget it.`}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <Input
+              nativeInput
+              autoFocus
+              aria-label={gt`Repository`}
+              placeholder="owner/repo"
+              value={url}
+              onChange={(event) => {
+                setUrl(event.target.value);
+                setError(null);
+              }}
+            />
+            {error === null ? null : (
+              <p role="alert" className="pt-2 text-xs text-destructive-foreground">
+                {error}
+              </p>
+            )}
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" type="button" />}>
+              <T>Cancel</T>
+            </DialogClose>
+            <Button type="submit" disabled={saving}>
+              <T>Save</T>
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
   );
 }

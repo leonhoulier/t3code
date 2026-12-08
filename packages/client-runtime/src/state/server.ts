@@ -2050,6 +2050,52 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:skill-library-unlink",
       tag: WS_METHODS.skillLibraryUnlink,
     }),
+    /** Read from session files, so it answers later than the list. */
+    skillLibraryUsage: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:skill-library-usage",
+      tag: WS_METHODS.skillLibraryUsage,
+    }),
+    skillLibraryBin: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:skill-library-bin",
+      tag: WS_METHODS.skillLibraryBin,
+    }),
+    skillLibrarySetSwitches: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-set-switches",
+      tag: WS_METHODS.skillLibrarySetSwitches,
+    }),
+    /** What one skill says, copy by copy. */
+    skillLibraryDocuments: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:skill-library-documents",
+      tag: WS_METHODS.skillLibraryDocuments,
+    }),
+    skillLibraryExport: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-export",
+      tag: WS_METHODS.skillLibraryExport,
+    }),
+    skillLibraryInstall: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-install",
+      tag: WS_METHODS.skillLibraryInstall,
+    }),
+    skillLibraryUninstall: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-uninstall",
+      tag: WS_METHODS.skillLibraryUninstall,
+    }),
+    skillLibrarySave: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-save",
+      tag: WS_METHODS.skillLibrarySave,
+    }),
+    skillLibraryRestore: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-restore",
+      tag: WS_METHODS.skillLibraryRestore,
+    }),
+    skillLibrarySetSource: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-set-source",
+      tag: WS_METHODS.skillLibrarySetSource,
+    }),
+    skillLibraryCheckUpdates: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-check-updates",
+      tag: WS_METHODS.skillLibraryCheckUpdates,
+    }),
     mcpGatewaySignInStart: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-gateway-sign-in-start",
       tag: WS_METHODS.mcpGatewaySignInStart,
