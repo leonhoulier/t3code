@@ -13,6 +13,12 @@ import {
   AgentToolsListInput,
 } from "./agentTools.ts";
 import {
+  SkillLibraryError,
+  SkillLibraryLinkInput,
+  SkillLibraryList,
+  SkillLibraryUnlinkInput,
+} from "./skillLibrary.ts";
+import {
   McpAppCallToolInput,
   McpAppCallToolResult,
   McpAppReadResourceInput,
@@ -627,6 +633,9 @@ export const WS_METHODS = {
   serverRefreshProviders: "server.refreshProviders",
   toolsList: "tools.list",
   toolsAgentMcpServers: "tools.agentMcpServers",
+  skillLibraryList: "skillLibrary.list",
+  skillLibraryLink: "skillLibrary.link",
+  skillLibraryUnlink: "skillLibrary.unlink",
   serverGetProviderRuntimeModeLimits: "server.getProviderRuntimeModeLimits",
   serverUpdateProvider: "server.updateProvider",
   serverUpdateServer: "server.updateServer",
@@ -1005,6 +1014,22 @@ const WsToolsAgentMcpServersRpc = Rpc.make(WS_METHODS.toolsAgentMcpServers, {
   payload: Schema.Struct({}),
   success: AgentMcpServers,
   error: EnvironmentAuthorizationError,
+});
+
+const WsSkillLibraryListRpc = Rpc.make(WS_METHODS.skillLibraryList, {
+  payload: Schema.Struct({}),
+  success: SkillLibraryList,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsSkillLibraryLinkRpc = Rpc.make(WS_METHODS.skillLibraryLink, {
+  payload: SkillLibraryLinkInput,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
+});
+
+const WsSkillLibraryUnlinkRpc = Rpc.make(WS_METHODS.skillLibraryUnlink, {
+  payload: SkillLibraryUnlinkInput,
+  error: Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]),
 });
 
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
@@ -2708,6 +2733,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerRefreshProvidersRpc,
   WsToolsListRpc,
   WsToolsAgentMcpServersRpc,
+  WsSkillLibraryListRpc,
+  WsSkillLibraryLinkRpc,
+  WsSkillLibraryUnlinkRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
