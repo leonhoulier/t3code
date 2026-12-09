@@ -19,6 +19,14 @@ export type SkillFilter =
 
 export type SkillUpdateState = SkillLibraryUpdateCheck["results"][number]["state"];
 
+/** The source has moved past this copy. */
+export const hasUpdate = (state: SkillUpdateState | undefined) =>
+  state === "behind" || state === "differs";
+
+/** There is an update T3 can write: a git checkout is left to git. */
+export const canUpdateHere = (skill: SkillSummary, state: SkillUpdateState | undefined) =>
+  hasUpdate(state) && !skill.checkout;
+
 /** One skill's use across agents. */
 export interface SkillUseTotal {
   readonly count: number;
@@ -315,7 +323,7 @@ export function filterSkills(
   const matches = (skill: SkillSummary) => {
     if (filter === "all") return true;
     if (filter === "off") return skillSwitch([skill], disabled) !== "on";
-    if (filter === "outdated") return updates.get(skill.name) === "differs";
+    if (filter === "outdated") return hasUpdate(updates.get(skill.name));
     if (filter === "differ") return skillVersions(skill).size > 1;
     const having = agents.filter((agent) =>
       skill.readBy.some((reader) => reader.driver === agent.driver),

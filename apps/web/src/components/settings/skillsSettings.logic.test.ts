@@ -168,13 +168,13 @@ describe("filterSkills", () => {
 });
 
 describe("filterSkills search", () => {
-  const items = [skill("council"), skill("detail-department-brand"), skill("plugin:data-audit")];
+  const items = [skill("council"), skill("marketing-department-brand"), skill("plugin:data-audit")];
   const names = (search: string) =>
     filterSkills(items, [claude], "all", search).map((item) => item.name);
 
   it("forgives one wrong letter in a name or one of its words", () => {
     expect(names("concil")).toEqual(["council"]);
-    expect(names("departmnt")).toEqual(["detail-department-brand"]);
+    expect(names("departmnt")).toEqual(["marketing-department-brand"]);
   });
 
   it("does not match letters scattered through a long name, or a short typo", () => {

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeZlib from "node:zlib";
@@ -18,6 +19,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as SkillLibrary from "./SkillLibrary.ts";
+import { parseRecords } from "./skillSources.ts";
 
 const claude = ProviderDriverKind.make("claudeAgent");
 const codex = ProviderDriverKind.make("codex");
@@ -870,6 +872,13 @@ it.effect("remembers a source the user set, only where the files name none", () 
       inHome(home),
     );
 
+    // Only the one whose files git keeps is left to git.
+    const { skills } = yield* library.list(providers).pipe(inHome(home));
+    assert.deepStrictEqual(
+      skills.map((entry) => entry.checkout),
+      [true, undefined],
+    );
+
     yield* library
       .setSource({ names: ["audit", "review"], url: "owner/skills" })
       .pipe(inHome(home));
@@ -891,70 +900,523 @@ it.effect("remembers a source the user set, only where the files name none", () 
   }).pipe(Effect.provide(layer)),
 );
 
-/** Stands in for `git clone`: writes the repository's files where git was told to. */
-const clones: Array<ProcessRunner.ProcessRunInput> = [];
-const fakeGit = Layer.succeed(ProcessRunner.ProcessRunner, {
-  run: (input) =>
-    Effect.promise(async () => {
-      clones.push(input);
-      const [url, checkout] = input.args.slice(-2) as [string, string];
-      const reachable = url === "https://github.com/owner/skills";
-      if (reachable) {
-        for (const [file, contents] of Object.entries({
-          "skills/review/SKILL.md": skill.replaceAll("\n", "\r\n"),
-          "skills/audit/SKILL.md": named("audit", "A newer audit."),
-        })) {
-          await NodeFSP.mkdir(NodePath.dirname(NodePath.join(checkout, file)), { recursive: true });
-          await NodeFSP.writeFile(NodePath.join(checkout, file), contents);
-        }
+/** A git repository with one commit per step. A step's `null` removes the file. */
+const repository = Effect.fn(function* (
+  commits: ReadonlyArray<Readonly<Record<string, string | null>>>,
+) {
+  const directory = yield* temporaryHome({});
+  const git = (...args: ReadonlyArray<string>) =>
+    NodeChildProcess.execFileSync("git", [
+      "-C",
+      directory,
+      "-c",
+      "user.name=t3",
+      "-c",
+      "user.email=t3@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.autocrlf=false",
+      ...args,
+    ]);
+  git("init", "--quiet", "--initial-branch=main");
+  for (const files of commits) {
+    for (const [file, contents] of Object.entries(files)) {
+      const target = NodePath.join(directory, file);
+      if (contents === null) yield* Effect.promise(() => NodeFSP.rm(target));
+      else {
+        yield* Effect.promise(() => NodeFSP.mkdir(NodePath.dirname(target), { recursive: true }));
+        yield* Effect.promise(() => NodeFSP.writeFile(target, contents));
       }
-      return {
-        stdout: "",
-        stderr: "",
-        code: ChildProcessSpawner.ExitCode(reachable ? 0 : 128),
-        timedOut: false,
-        stdoutTruncated: false,
-        stderrTruncated: false,
-        stdoutInvalidUtf8: false,
-        stderrInvalidUtf8: false,
-      };
-    }),
+    }
+    git("add", "--all");
+    git("commit", "--quiet", "--message", "step");
+  }
+  return directory;
 });
 
-it.effect("compares installed skills with a fresh copy of their source", () =>
+/** Real git, with each address replaced by a local repository and no network reachable. */
+const gitServing = (
+  repositories: ReadonlyMap<string, string>,
+  calls: Array<ProcessRunner.ProcessRunInput>,
+) =>
+  Layer.succeed(ProcessRunner.ProcessRunner, {
+    run: (input) =>
+      Effect.callback((resume) => {
+        calls.push(input);
+        const args = input.args.map((arg) => {
+          const local = repositories.get(arg);
+          return local === undefined ? arg : `file://${local}`;
+        });
+        NodeChildProcess.execFile(
+          input.command,
+          args,
+          { env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, maxBuffer: 16 * 1024 * 1024 },
+          (error, stdout, stderr) =>
+            resume(
+              Effect.succeed({
+                stdout,
+                stderr,
+                code: ChildProcessSpawner.ExitCode(error === null ? 0 : 128),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              }),
+            ),
+        );
+      }),
+  });
+
+const clonesIn = (calls: ReadonlyArray<ProcessRunner.ProcessRunInput>) =>
+  calls.filter((call) => call.args.includes("clone"));
+
+const helper = `${"print('a helper only this skill ships')\n".repeat(8)}`;
+const version = (name: string, number: number) => named(name, `${name} version ${number}.`);
+const published = [
+  {
+    "skills/review/SKILL.md": version("review", 1),
+    "skills/review/run.sh": "echo one\n",
+    "skills/audit/SKILL.md": version("audit", 1),
+    "skills/crlf/SKILL.md": version("crlf", 1),
+    "skills/gone/SKILL.md": version("gone", 1),
+    "skills/tool/SKILL.md": version("tool", 1),
+    "skills/tool/scripts/helper.py": helper,
+    "skills/later/SKILL.md": version("later", 1),
+    "skills/moved/SKILL.md": version("moved", 1),
+    "skills/partial/SKILL.md": version("partial", 1),
+    "skills/partial/README.md": "For the repository's readers.\n",
+    "templates/one/SKILL.md": version("dup", 1),
+    "templates/two/SKILL.md": version("dup", 1),
+  },
+  {
+    "skills/review/SKILL.md": version("review", 2),
+    "skills/review/run.sh": "echo two\n",
+    "skills/tool/SKILL.md": version("tool", 2),
+    "skills/gone/SKILL.md": null,
+    "skills/moved/SKILL.md": null,
+    "plugins/pack/skills/moved/SKILL.md": version("moved", 2),
+  },
+];
+
+it.effect(
+  "records which version of which folder each skill is, and tells whose change is new",
+  () =>
+    Effect.gen(function* () {
+      const calls: Array<ProcessRunner.ProcessRunInput> = [];
+      const source = yield* repository(published);
+      const url = "https://github.com/owner/skills";
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const home = yield* temporaryHome({
+          // As published, one version back.
+          ".claude/skills/review/SKILL.md": version("review", 1),
+          ".claude/skills/review/run.sh": "echo one\n",
+          ".claude/skills/review/notes.md": "mine\n",
+          ".claude/skills/audit/SKILL.md": version("audit", 1),
+          ".claude/skills/crlf/SKILL.md": version("crlf", 1).replaceAll("\n", "\r\n"),
+          ".claude/skills/gone/SKILL.md": version("gone", 1),
+          // Its SKILL.md was rewritten here, and its script was not.
+          ".claude/skills/tool/SKILL.md": named("tool", "Rewritten here."),
+          ".claude/skills/tool/scripts/helper.py": helper,
+          ".claude/skills/moved/SKILL.md": version("moved", 1),
+          // The installer took the SKILL.md alone.
+          ".claude/skills/partial/SKILL.md": version("partial", 1),
+          ".claude/skills/dup/SKILL.md": version("dup", 1),
+          ".claude/skills/own/SKILL.md": named("own", "No source."),
+        });
+        const library = yield* SkillLibrary.SkillLibrary;
+
+        const result = yield* library
+          .findSources({ repository: "owner/skills" }, [])
+          .pipe(inHome(home));
+        assert.deepStrictEqual(
+          result.found.map(({ name, state }) => [name, state]),
+          [
+            ["audit", "current"],
+            ["crlf", "current"],
+            ["gone", "missing"],
+            ["moved", "behind"],
+            ["partial", "current"],
+            ["review", "behind"],
+            ["tool", "differs"],
+          ],
+        );
+        assert.strictEqual(result.remaining, 2);
+        assert.deepStrictEqual(result.unreachable, []);
+
+        const records = parseRecords(
+          yield* fs.readFileString(path.join(stateDir, "skill-sources.json")),
+        );
+        assert.strictEqual(records.get("review")?.folder, "skills/review");
+        assert.match(records.get("review")?.commit ?? "", /^[0-9a-f]{40}$/);
+        assert.deepStrictEqual(Object.keys(records.get("review")?.files ?? {}).toSorted(), [
+          "SKILL.md",
+          "run.sh",
+        ]);
+        // Only what is the author's counts as the version installed.
+        assert.deepStrictEqual(Object.keys(records.get("tool")?.files ?? {}), [
+          "scripts/helper.py",
+        ]);
+        assert.isUndefined(records.get("tool")?.commit);
+        assert.isFalse(records.has("dup"));
+
+        for (const { args, env } of calls) {
+          assert.strictEqual(env?.GIT_TERMINAL_PROMPT, "0");
+          assert.strictEqual(env?.GIT_ALLOW_PROTOCOL, "https:ssh");
+          assert.include(args, "core.hooksPath=/dev/null");
+        }
+        assert.strictEqual(clonesIn(calls)[0]?.args.at(-3), "--");
+
+        // A skill that arrives later is recognised from what was already read.
+        yield* fs.makeDirectory(path.join(home, ".codex/skills/later"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(home, ".codex/skills/later/SKILL.md"),
+          version("later", 1),
+        );
+        const read = clonesIn(calls).length;
+        const { skills } = yield* library.list(providers).pipe(inHome(home));
+        assert.strictEqual(clonesIn(calls).length, read);
+        assert.strictEqual(skills.find((entry) => entry.name === "later")?.repo, "owner/skills");
+        assert.isUndefined(skills.find((entry) => entry.name === "own")?.repo);
+
+        // An edit here is the user's, and an author's change on top of it is both.
+        yield* fs.writeFileString(path.join(home, ".claude/skills/audit/SKILL.md"), "edited\n");
+        yield* fs.writeFileString(path.join(home, ".claude/skills/review/run.sh"), "echo mine\n");
+        const { results } = yield* library.checkUpdates.pipe(inHome(home));
+        assert.deepStrictEqual(
+          results.map(({ name, state }) => [name, state]),
+          [
+            ["audit", "edited"],
+            ["crlf", "current"],
+            ["gone", "missing"],
+            ["later", "current"],
+            ["moved", "behind"],
+            ["partial", "current"],
+            ["review", "differs"],
+            ["tool", "differs"],
+          ],
+        );
+      }).pipe(Effect.provide(layerWith(gitServing(new Map([[url, source]]), calls))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const updatesFixture = [
+  {
+    "skills/review/SKILL.md": version("review", 1),
+    "skills/review/run.sh": "echo one\n",
+    "skills/keep/SKILL.md": version("keep", 1),
+    "skills/keep/notes.md": "the author's notes\n",
+    "skills/clash/SKILL.md": version("clash", 1),
+    "skills/clash/helper.py": helper,
+    "skills/linked/SKILL.md": version("linked", 1),
+    "skills/linked/run.sh": "echo one\n",
+    "skills/pinned/SKILL.md": version("pinned", 1),
+  },
+  {
+    "skills/review/SKILL.md": version("review", 2),
+    "skills/review/run.sh": "echo two\n",
+    "skills/review/extra/new.py": "print('new')\n",
+    "skills/keep/SKILL.md": version("keep", 2),
+    "skills/clash/SKILL.md": version("clash", 2),
+    "skills/linked/SKILL.md": version("linked", 2),
+    "skills/linked/run.sh": "echo two\n",
+    "skills/pinned/SKILL.md": version("pinned", 2),
+  },
+];
+
+it.effect("updates only what the author changed, keeps the rest, and can take it all back", () =>
   Effect.gen(function* () {
-    const home = yield* temporaryHome({
-      ".claude/skills/review/SKILL.md": skill,
-      ".claude/skills/audit/SKILL.md": named("audit", "Audit."),
-      ".claude/skills/gone/SKILL.md": named("gone", "Gone."),
-      ".claude/skills/private/SKILL.md": named("private", "Private."),
-      ".claude/skills/own/SKILL.md": named("own", "No source."),
-    });
-    const library = yield* SkillLibrary.SkillLibrary;
-    yield* library
-      .setSource({ names: ["review", "audit", "gone"], url: "owner/skills" })
-      .pipe(inHome(home));
-    yield* library.setSource({ names: ["private"], url: "owner/private" }).pipe(inHome(home));
+    const calls: Array<ProcessRunner.ProcessRunInput> = [];
+    const source = yield* repository(updatesFixture);
+    const url = "https://github.com/owner/skills";
+    yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* temporaryHome({
+        ".claude/skills/review/SKILL.md": version("review", 1),
+        ".claude/skills/review/run.sh": "echo one\n",
+        ".claude/skills/review/mine.md": "added here\n",
+        ".claude/skills/keep/SKILL.md": version("keep", 1),
+        ".claude/skills/keep/notes.md": "my notes\n",
+        ".claude/skills/clash/SKILL.md": named("clash", "Rewritten here."),
+        ".claude/skills/clash/helper.py": helper,
+        ".claude/skills/linked/SKILL.md": version("linked", 1),
+        "elsewhere/run.sh": "echo one\n",
+        // A repository of the user's own holds this one.
+        "Projects/own/.git/config": "[core]\n",
+        "Projects/own/skills/pinned/SKILL.md": version("pinned", 1),
+      });
+      yield* linkIn(home, "elsewhere/run.sh", ".claude/skills/linked/run.sh");
+      yield* linkIn(home, "Projects/own/skills/pinned", ".claude/skills/pinned");
+      const library = yield* SkillLibrary.SkillLibrary;
+      yield* library.findSources({ repository: "owner/skills" }, []).pipe(inHome(home));
+      const read = (file: string) => fs.readFileString(path.join(home, file));
 
-    const { results } = yield* library.checkUpdates.pipe(inHome(home));
+      const { plans } = yield* library
+        .planUpdate({ names: ["review", "keep", "clash", "linked", "pinned"] })
+        .pipe(inHome(home));
+      const plan = (name: string) => plans.find((entry) => entry.name === name)!;
+      assert.deepStrictEqual(
+        plan("review").files.map((file) => [file.path, file.change, file.runnable]),
+        [
+          ["SKILL.md", "change", false],
+          ["extra/new.py", "add", true],
+          ["run.sh", "change", true],
+        ],
+      );
+      // Written nothing yet.
+      assert.strictEqual(yield* read(".claude/skills/review/run.sh"), "echo one\n");
+      assert.deepStrictEqual(
+        plan("keep").files.map((file) => [file.path, file.change, file.conflict]),
+        [
+          ["SKILL.md", "change", false],
+          ["notes.md", "keep", false],
+        ],
+      );
+      assert.isTrue(plan("clash").files.some((file) => file.conflict));
+      assert.strictEqual(plan("linked").blocked, "linked");
+      assert.strictEqual(plan("pinned").blocked, "checkout");
 
-    assert.deepStrictEqual(
-      results.toSorted((left, right) => left.name.localeCompare(right.name)),
-      [
-        { name: "audit", state: "differs" },
-        { name: "gone", state: "missing" },
-        { name: "private", state: "unreachable" },
-        { name: "review", state: "current" },
-      ],
-    );
-    // One fetch per source, which can only be a network address and can never prompt.
-    assert.strictEqual(clones.length, 2);
-    for (const { args, env } of clones) {
-      assert.strictEqual(args.at(-3), "--");
-      assert.strictEqual(env?.GIT_ALLOW_PROTOCOL, "https:ssh");
-      assert.strictEqual(env?.GIT_TERMINAL_PROMPT, "0");
-    }
-  }).pipe(Effect.provide(layerWith(fakeGit))),
+      const commit = plan("review").commit!;
+      const outcome = yield* library
+        .update({
+          updates: [
+            { name: "review", commit },
+            { name: "keep", commit },
+            { name: "clash", commit },
+            { name: "linked", commit },
+            { name: "pinned", commit },
+          ],
+        })
+        .pipe(inHome(home));
+      assert.deepStrictEqual(outcome.updated.toSorted(), ["keep", "review"]);
+      assert.deepStrictEqual(outcome.left.map(({ name, reason }) => [name, reason]).toSorted(), [
+        ["clash", "edited"],
+        ["linked", "linked"],
+        ["pinned", "checkout"],
+      ]);
+      assert.strictEqual(yield* read(".claude/skills/review/SKILL.md"), version("review", 2));
+      assert.strictEqual(yield* read(".claude/skills/review/run.sh"), "echo two\n");
+      assert.strictEqual(yield* read(".claude/skills/review/extra/new.py"), "print('new')\n");
+      // What only this machine has stays.
+      assert.strictEqual(yield* read(".claude/skills/review/mine.md"), "added here\n");
+      assert.strictEqual(yield* read(".claude/skills/keep/notes.md"), "my notes\n");
+      assert.strictEqual(yield* read(".claude/skills/keep/SKILL.md"), version("keep", 2));
+      assert.strictEqual(
+        yield* read(".claude/skills/clash/SKILL.md"),
+        named("clash", "Rewritten here."),
+      );
+      assert.strictEqual(yield* read("elsewhere/run.sh"), "echo one\n");
+      assert.strictEqual(yield* read("Projects/own/skills/pinned/SKILL.md"), version("pinned", 1));
+
+      const after = (yield* library.checkUpdates.pipe(inHome(home))).results;
+      assert.deepStrictEqual(
+        after
+          .filter((entry) => ["review", "keep"].includes(entry.name))
+          .map((entry) => entry.state),
+        ["edited", "current"],
+      );
+
+      // Taking it back puts every file as it was, and removes the one it added.
+      yield* library.undoUpdate({ id: outcome.id! }).pipe(inHome(home));
+      assert.strictEqual(yield* read(".claude/skills/review/SKILL.md"), version("review", 1));
+      assert.strictEqual(yield* read(".claude/skills/review/run.sh"), "echo one\n");
+      assert.isFalse(yield* fs.exists(path.join(home, ".claude/skills/review/extra/new.py")));
+      assert.strictEqual(yield* read(".claude/skills/keep/SKILL.md"), version("keep", 1));
+      const gone = yield* library.undoUpdate({ id: outcome.id! }).pipe(inHome(home), Effect.flip);
+      assert.strictEqual(gone.reason, "failed");
+    }).pipe(Effect.provide(layerWith(gitServing(new Map([[url, source]]), calls))));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("writes only the version that was shown, and won't undo over a later edit", () =>
+  Effect.gen(function* () {
+    const calls: Array<ProcessRunner.ProcessRunInput> = [];
+    const source = yield* repository(updatesFixture);
+    const url = "https://github.com/owner/skills";
+    yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* temporaryHome({
+        ".claude/skills/clash/SKILL.md": named("clash", "Rewritten here."),
+        ".claude/skills/clash/helper.py": helper,
+      });
+      const library = yield* SkillLibrary.SkillLibrary;
+      yield* library.findSources({ repository: "owner/skills" }, []).pipe(inHome(home));
+      const file = path.join(home, ".claude/skills/clash/SKILL.md");
+
+      const stale = yield* library
+        .update({ updates: [{ name: "clash", commit: "0".repeat(40) }], replaceEdited: true })
+        .pipe(inHome(home));
+      assert.deepStrictEqual(stale.left, [{ name: "clash", reason: "moved" }]);
+      assert.isUndefined(stale.id);
+      assert.strictEqual(yield* fs.readFileString(file), named("clash", "Rewritten here."));
+
+      const { plans } = yield* library.planUpdate({ names: ["clash"] }).pipe(inHome(home));
+      const done = yield* library
+        .update({
+          updates: [{ name: "clash", commit: plans[0]!.commit! }],
+          replaceEdited: true,
+        })
+        .pipe(inHome(home));
+      assert.deepStrictEqual(done.updated, ["clash"]);
+      assert.strictEqual(yield* fs.readFileString(file), version("clash", 2));
+
+      yield* fs.writeFileString(file, "edited after the update\n");
+      const refused = yield* library.undoUpdate({ id: done.id! }).pipe(inHome(home), Effect.flip);
+      assert.strictEqual(refused.reason, "changed");
+      assert.strictEqual(yield* fs.readFileString(file), "edited after the update\n");
+      // The record of where it came from is not given up either.
+      const { skills } = yield* library.list(providers).pipe(inHome(home));
+      assert.strictEqual(skills.find((entry) => entry.name === "clash")?.repo, "owner/skills");
+    }).pipe(Effect.provide(layerWith(gitServing(new Map([[url, source]]), calls))));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("lists a repository's skills and installs the version that was listed", () =>
+  Effect.gen(function* () {
+    const calls: Array<ProcessRunner.ProcessRunInput> = [];
+    const source = yield* repository([
+      {
+        "skills/review/SKILL.md": version("review", 1),
+        "skills/review/run.sh": "echo one\n",
+        "skills/audit/SKILL.md": version("audit", 1),
+        ".claude/skills/audit/SKILL.md": version("audit", 1),
+        "docs/readme.md": "not a skill\n",
+      },
+    ]);
+    const url = "https://github.com/owner/skills";
+    yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* temporaryHome({ ".claude/skills/audit/SKILL.md": version("audit", 1) });
+      const library = yield* SkillLibrary.SkillLibrary;
+
+      const listed = yield* library.repository({ repository: "owner/skills" }).pipe(inHome(home));
+      assert.deepStrictEqual(
+        listed.skills.map((entry) => [entry.name, entry.folder, entry.installed, entry.runnable]),
+        [
+          ["audit", "skills/audit", true, []],
+          ["review", "skills/review", false, ["run.sh"]],
+        ],
+      );
+      assert.strictEqual(listed.skills[1]?.description, "review version 1.");
+      assert.isFalse(yield* fs.exists(path.join(home, ".agents")));
+
+      const stale = yield* library
+        .addFromRepository({
+          repository: "owner/skills",
+          commit: "0".repeat(40),
+          folders: ["skills/review"],
+          drivers: [claude],
+        })
+        .pipe(inHome(home));
+      assert.deepStrictEqual(stale, { added: [], left: [{ name: "review", reason: "moved" }] });
+
+      const done = yield* library
+        .addFromRepository({
+          repository: "owner/skills",
+          commit: listed.commit,
+          folders: ["skills/review", "skills/audit", "../escape"],
+          drivers: [claude, codex],
+        })
+        .pipe(inHome(home));
+      assert.deepStrictEqual(done.added, [{ name: "review", path: "~/.claude/skills/review" }]);
+      assert.deepStrictEqual(done.left.map(({ name, reason }) => [name, reason]).toSorted(), [
+        ["audit", "occupied"],
+        ["escape", "missing"],
+      ]);
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(home, ".claude/skills/review/run.sh")),
+        "echo one\n",
+      );
+      // The other agent reads it through a link, and nothing already there was touched.
+      assert.isTrue(
+        (yield* fs.readLink(path.join(home, ".agents/skills/review"))).endsWith(
+          ".claude/skills/review",
+        ),
+      );
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(home, ".claude/skills/audit/SKILL.md")),
+        version("audit", 1),
+      );
+      const { skills } = yield* library.list(providers).pipe(inHome(home));
+      const added = skills.find((entry) => entry.name === "review");
+      assert.strictEqual(added?.repo, "owner/skills");
+      assert.deepStrictEqual(
+        added?.readBy.map((reader) => reader.driver),
+        [claude, codex],
+      );
+      const { results } = yield* library.checkUpdates.pipe(inHome(home));
+      assert.deepStrictEqual(results.find((entry) => entry.name === "review")?.state, "current");
+
+      const bad = yield* library
+        .repository({ repository: "https://user:secret@example.com/x" })
+        .pipe(inHome(home), Effect.flip);
+      assert.strictEqual(bad.reason, "invalidSource");
+      const missing = yield* library
+        .repository({ repository: "owner/private" })
+        .pipe(inHome(home), Effect.flip);
+      assert.strictEqual(missing.reason, "unreachable");
+      assert.notInclude(missing.message, "private");
+    }).pipe(Effect.provide(layerWith(gitServing(new Map([[url, source]]), calls))));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("looks only where this machine already points, and never over what the user said", () =>
+  Effect.gen(function* () {
+    const calls: Array<ProcessRunner.ProcessRunInput> = [];
+    const source = yield* repository(published);
+    const url = "https://github.com/owner/skills";
+    yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* temporaryHome({
+        ".claude/skills/audit/SKILL.md": version("audit", 1),
+        ".claude/skills/review/SKILL.md": version("review", 1),
+        ".claude/skills/later/SKILL.md": version("later", 1),
+        ".claude/skills/crlf/SKILL.md": version("crlf", 1),
+        ".agents/skills/locked/SKILL.md": named("locked", "From the installer."),
+        ".agents/.skill-lock.json": JSON.stringify({
+          version: 3,
+          skills: {
+            locked: {
+              sourceType: "github",
+              sourceUrl: "https://github.com/owner/private.git",
+              skillPath: "skills/locked/SKILL.md",
+            },
+          },
+        }),
+        // A project that is a checkout holding one of them.
+        "work/pack/.git/config": `[remote "origin"]\n\turl = ${url}\n`,
+        "work/pack/skills/audit/SKILL.md": version("audit", 1),
+      });
+      const library = yield* SkillLibrary.SkillLibrary;
+      yield* library.setSource({ names: ["review"], url: "", mine: true }).pipe(inHome(home));
+      yield* library.setSource({ names: ["later"], url: "owner/other" }).pipe(inHome(home));
+
+      const result = yield* library
+        .findSources({}, [path.join(home, "work/pack")])
+        .pipe(inHome(home));
+      assert.deepStrictEqual(
+        result.found.map((entry) => entry.name),
+        ["audit", "crlf"],
+      );
+      assert.deepStrictEqual(result.unreachable.toSorted(), ["owner/other", "owner/private"]);
+
+      const { skills } = yield* library.list(providers).pipe(inHome(home));
+      const named_ = (name: string) => skills.find((entry) => entry.name === name);
+      assert.strictEqual(named_("review")?.mine, true);
+      assert.isUndefined(named_("review")?.repo);
+      assert.strictEqual(named_("later")?.repo, "owner/other");
+      assert.strictEqual(named_("locked")?.repo, "owner/private");
+      assert.isFalse(yield* fs.exists(path.join(home, ".claude/skills/audit/.git")));
+    }).pipe(Effect.provide(layerWith(gitServing(new Map([[url, source]]), calls))));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("shows each different version of a skill once, with the files it holds", () =>

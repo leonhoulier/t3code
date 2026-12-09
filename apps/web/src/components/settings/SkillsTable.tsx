@@ -34,6 +34,8 @@ import {
   switchReaches,
   type SkillGroup,
   type SkillSwitch,
+  canUpdateHere,
+  hasUpdate,
   type SkillUpdateState,
   type SkillUseTotal,
 } from "./skillsSettings.logic";
@@ -66,6 +68,10 @@ export interface SkillTableContext {
   readonly devices: ReadonlyArray<Device>;
   readonly onCopy: (skill: SkillSummary, device: Device) => void;
   readonly onSetSource: (target: SourceTarget) => void;
+  /** Shows what updating these from their source would write, then writes it. */
+  readonly onUpdate: (skills: ReadonlyArray<SkillSummary>) => void;
+  /** Marks a skill as the user's own, or takes that back. */
+  readonly onSetMine: (skill: SkillSummary, mine: boolean) => void;
   readonly onChanged: () => void;
 }
 
@@ -256,7 +262,8 @@ export function SkillGroupRows({
     author: gt`Author`,
     family: authors ? gt`Grouped by name · some by ${{ authors }}` : gt`Grouped by name`,
   }[group.kind];
-  const outdated = group.items.filter((item) => table.updates?.get(item.name) === "differs");
+  const outdated = group.items.filter((item) => hasUpdate(table.updates?.get(item.name)));
+  const writable = outdated.filter((item) => !item.checkout);
   const uses = group.items.reduce(
     (sum, item) => sum + (table.usage?.get(item.name)?.count ?? 0),
     0,
@@ -285,7 +292,7 @@ export function SkillGroupRows({
         <div className={cn(CELL.blurb, "text-xs text-muted-foreground")}>
           {outdated.length > 0 ? (
             <Badge variant="warning" size="sm">
-              {gt`${{ count: outdated.length }} differ from source`}
+              {gt`${{ count: outdated.length }} to update`}
             </Badge>
           ) : null}
           <span className="truncate">{origin}</span>
@@ -331,9 +338,16 @@ export function SkillGroupRows({
           </MenuTrigger>
           <MenuPopup align="end">
             {outdated.length > 0 ? (
-              <MenuItem onClick={() => void actions.update(outdated)}>
-                {gt`Update ${{ count: outdated.length }} in a thread`}
-              </MenuItem>
+              <>
+                {writable.length > 0 ? (
+                  <MenuItem onClick={() => table.onUpdate(writable)}>
+                    {gt`Update ${{ count: writable.length }}…`}
+                  </MenuItem>
+                ) : null}
+                <MenuItem onClick={() => void actions.update(outdated)}>
+                  {gt`Update ${{ count: outdated.length }} in a thread`}
+                </MenuItem>
+              </>
             ) : null}
             {sourceTarget === null ? null : (
               <MenuItem onClick={() => table.onSetSource(sourceTarget)}>
@@ -592,6 +606,7 @@ function SkillRow({
     .join(", ");
   const facts = [
     skill.repo === undefined ? "" : gt`From ${{ repo: skill.repo }}`,
+    skill.mine ? gt`Yours` : "",
     otherNames ? gt`Also installed as ${{ names: otherNames }}` : "",
     byAgent === undefined ? "" : gt`Used by ${{ agents: byAgent }}`,
   ]
@@ -601,8 +616,10 @@ function SkillRow({
     update === undefined
       ? null
       : {
-          current: gt`Matches source`,
-          differs: gt`Differs from source`,
+          current: gt`Up to date`,
+          behind: gt`Update available`,
+          edited: gt`Edited here`,
+          differs: gt`Edited, update available`,
           missing: gt`Not in source`,
           unreachable: gt`Source unreachable`,
         }[update];
@@ -627,21 +644,21 @@ function SkillRow({
         <span className="truncate">{skill.name}</span>
       </button>
       <div className={CELL.blurb}>
-        {updateLabel === null ? null : update === "differs" ? (
+        {updateLabel === null ? null : canUpdateHere(skill, update) ? (
           <SharedTooltipTrigger
-            label={gt`Update in a thread`}
+            label={gt`Update…`}
             render={
               <Badge
                 variant="warning"
                 size="sm"
-                render={<button type="button" onClick={() => void actions.update([skill])} />}
+                render={<button type="button" onClick={() => table.onUpdate([skill])} />}
               />
             }
           >
             {updateLabel}
           </SharedTooltipTrigger>
         ) : (
-          <Badge variant="outline" size="sm">
+          <Badge variant={hasUpdate(update) ? "warning" : "outline"} size="sm">
             {updateLabel}
           </Badge>
         )}
@@ -718,10 +735,17 @@ function SkillRow({
           <MenuItem onClick={() => void actions.improve(skill)}>
             <T>Improve in a thread</T>
           </MenuItem>
-          {update === "differs" ? (
-            <MenuItem onClick={() => void actions.update([skill])}>
-              <T>Update in a thread</T>
-            </MenuItem>
+          {hasUpdate(update) ? (
+            <>
+              {canUpdateHere(skill, update) ? (
+                <MenuItem onClick={() => table.onUpdate([skill])}>
+                  <T>Update…</T>
+                </MenuItem>
+              ) : null}
+              <MenuItem onClick={() => void actions.update([skill])}>
+                <T>Update in a thread</T>
+              </MenuItem>
+            </>
           ) : null}
           {table.devices.map((device) => (
             <MenuItem key={device.environmentId} onClick={() => table.onCopy(skill, device)}>
@@ -733,6 +757,15 @@ function SkillRow({
               <T>Set source…</T>
             </MenuItem>
           )}
+          {skill.mine ? (
+            <MenuItem onClick={() => table.onSetMine(skill, false)}>
+              <T>Not mine</T>
+            </MenuItem>
+          ) : skill.repo === undefined ? (
+            <MenuItem onClick={() => table.onSetMine(skill, true)}>
+              <T>I wrote this</T>
+            </MenuItem>
+          ) : null}
           <MenuSeparator />
           <MenuItem variant="destructive" onClick={() => void actions.uninstall([skill], agents)}>
             <T>Uninstall…</T>
