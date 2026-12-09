@@ -1,7 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * The user's skills across every agent's home folder. No skill file is ever deleted: a link
- * goes only while its files stay listed, and uninstalling moves entries into a bin.
+ * The user's skills across every agent's home folder. No skill file is ever lost: a link
+ * goes only while its files stay listed, uninstalling moves entries into a bin, and an
+ * update keeps what it replaces.
  */
 import * as NodeCrypto from "node:crypto";
 
@@ -14,11 +15,24 @@ import {
   type SkillLibraryDocumentsInput,
   type SkillLibraryExport,
   type SkillLibraryExportInput,
+  type SkillLibraryFindSourcesInput,
+  type SkillLibraryFindSourcesResult,
   type SkillLibraryInstallInput,
   type SkillLibraryInstallResult,
   type SkillLibraryLinkInput,
   type SkillLibrarySaveInput,
   type SkillLibraryList,
+  type SkillLibraryAddInput,
+  type SkillLibraryAddResult,
+  type SkillLibraryPlanUpdateInput,
+  type SkillLibraryRepository,
+  type SkillLibraryRepositoryInput,
+  type SkillLibraryPlanUpdateResult,
+  type SkillLibraryUndoUpdateInput,
+  type SkillLibraryUpdateInput,
+  type SkillLibraryUpdateResult,
+  type SkillUpdateBlock,
+  type SkillUpdatePlan,
   type SkillLibraryRestoreInput,
   type SkillLibraryRestoreResult,
   type SkillLibrarySetSourceInput,
@@ -27,6 +41,7 @@ import {
   type SkillLibraryUpdateCheck,
   type SkillLibraryUsage,
   type SkillSummary,
+  type SkillUpdate,
   type ServerProviderSkill,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -41,16 +56,35 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { ServerConfig } from "../config.ts";
 import { ProcessRunner } from "../processRunner.ts";
 import { discoverClaudeSkills, parseSkillYaml } from "../provider/Drivers/ClaudeSkills.ts";
+import { applyWrites, leavesFolder, revertWrites, type FileWrite } from "./skillApply.ts";
 import { listBin, moveToBin, restoreFromBin } from "./skillBin.ts";
 import { cloneableUrl, originUrl, parseSource, repoLabel } from "./skillRepoLabel.ts";
 import { claudeOff, codexOff } from "./skillOwnSettings.ts";
-import { checkSkillUpdates, comparableSkill } from "./skillUpdates.ts";
+import {
+  blobIds,
+  compareSkill,
+  matchSkill,
+  skillState,
+  upstreamSkill,
+  type FileChange,
+  type LocalSkill,
+  type RepositoryIndex,
+  type SkillMatch,
+} from "./skillMatching.ts";
+import {
+  checkoutFiles,
+  fetchIndex,
+  indexClone,
+  keepIndex,
+  savedIndexes,
+  withClone,
+} from "./skillRepository.ts";
+import { formatRecords, parseRecords, parseSkillLock, type SourceRecord } from "./skillSources.ts";
 import { collectSkillUses } from "./skillUsage.ts";
 
 interface AgentFolders {
@@ -113,10 +147,23 @@ const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---/;
 /** How far back use is counted. */
 const USAGE_WINDOW = Duration.days(90);
 
-/** Repository addresses the user set, by skill name. */
-const Sources = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
-const decodeSources = Schema.decodeUnknownOption(Sources);
-const encodeSources = Schema.encodeSync(Sources);
+/** The most repositories one search for sources reads. */
+const MAX_REPOSITORIES = 24;
+/** How far into a project a copy of a skill is looked for. */
+const PROJECT_DEPTH = 4;
+const MAX_PROJECT_FOLDERS = 4_000;
+
+/** Files an agent would run if a skill told it to. */
+const SCRIPT = /\.(sh|bash|zsh|fish|py|rb|pl|js|mjs|cjs|ts|ps1|bat|cmd)$/i;
+
+/** The most skills one repository listing shows. */
+const MAX_LISTED_SKILLS = 400;
+
+/** Two spellings of one repository's address. */
+const repositoryKey = (url: string) => (repoLabel(url) ?? url).toLowerCase();
+
+/** The states that say most come first, for a skill whose copies disagree. */
+const URGENCY = ["differs", "behind", "edited", "current"] as const;
 
 interface ProviderSummary {
   readonly driver: ProviderDriverKind;
@@ -224,6 +271,33 @@ export class SkillLibrary extends Context.Service<
       input: SkillLibrarySetSourceInput,
     ) => Effect.Effect<void, SkillLibraryError>;
     readonly checkUpdates: Effect.Effect<SkillLibraryUpdateCheck>;
+    /**
+     * Records where skills without a source came from, by finding their files in a
+     * repository. `projects` are folders that may hold a checkout of one.
+     */
+    readonly findSources: (
+      input: SkillLibraryFindSourcesInput,
+      projects: ReadonlyArray<string>,
+    ) => Effect.Effect<SkillLibraryFindSourcesResult, SkillLibraryError>;
+    /** What updating these skills from their source would write. Writes nothing. */
+    readonly planUpdate: (
+      input: SkillLibraryPlanUpdateInput,
+    ) => Effect.Effect<SkillLibraryPlanUpdateResult, SkillLibraryError>;
+    /** Writes the version that was planned, keeping what it replaces. */
+    readonly update: (
+      input: SkillLibraryUpdateInput,
+    ) => Effect.Effect<SkillLibraryUpdateResult, SkillLibraryError>;
+    /** The skills a repository holds. Writes nothing in the skill folders. */
+    readonly repository: (
+      input: SkillLibraryRepositoryInput,
+    ) => Effect.Effect<SkillLibraryRepository, SkillLibraryError>;
+    /** Installs skills from a repository, as the version that was listed. */
+    readonly addFromRepository: (
+      input: SkillLibraryAddInput,
+    ) => Effect.Effect<SkillLibraryAddResult, SkillLibraryError>;
+    readonly undoUpdate: (
+      input: SkillLibraryUndoUpdateInput,
+    ) => Effect.Effect<void, SkillLibraryError>;
     readonly documents: (
       input: SkillLibraryDocumentsInput,
     ) => Effect.Effect<SkillLibraryDocuments, SkillLibraryError>;
@@ -248,6 +322,8 @@ const make = Effect.gen(function* () {
   const readingHistory = yield* Semaphore.make(1);
   const binDirectory = path.join(stateDir, "skills-bin");
   const sourcesFile = path.join(stateDir, "skill-sources.json");
+  const indexDirectory = path.join(stateDir, "skill-repositories");
+  const keptDirectory = path.join(stateDir, "skill-updates");
   const provided = <A, E>(
     effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | ProcessRunner>,
   ) =>
@@ -545,11 +621,19 @@ const make = Effect.gen(function* () {
         identity(other.location) !== identity(entry.location) && other.realPath === entry.realPath,
     );
 
-  const readSources = fs.readFileString(sourcesFile).pipe(
-    Effect.map((text) => Option.getOrUndefined(decodeSources(text))),
-    Effect.orElseSucceed(() => undefined),
-    Effect.map((sources) => new Map(Object.entries(sources ?? {}))),
+  const readRecords = fs.readFileString(sourcesFile).pipe(
+    Effect.orElseSucceed(() => ""),
+    Effect.map(parseRecords),
   );
+
+  const writeRecords = (records: ReadonlyMap<string, SourceRecord>) =>
+    provided(
+      writeFileStringAtomically({ filePath: sourcesFile, contents: formatRecords(records) }),
+    ).pipe(
+      Effect.mapError(
+        (cause) => new SkillLibraryError({ reason: "failed", path: sourcesFile, cause }),
+      ),
+    );
 
   /** Everything on disk, as rows of skills with the entries behind each. */
   const survey = Effect.fn("SkillLibrary.survey")(function* (
@@ -619,7 +703,16 @@ const make = Effect.gen(function* () {
       ),
     );
     const origins = new Map<string, string | undefined>();
-    const sources = yield* readSources;
+    const records = yield* readRecords;
+    const env = yield* HostProcess.Environment;
+    const stateHome = env.XDG_STATE_HOME?.trim();
+    const lock = parseSkillLock(
+      (yield* textOf(
+        stateHome
+          ? path.join(stateHome, "skills", ".skill-lock.json")
+          : path.join(home, ".agents", ".skill-lock.json"),
+      )) ?? "",
+    );
     const offInClaude = claudeOff(yield* textOf(path.join(claude, "settings.json")));
     const offInCodex = codexOff(yield* textOf(path.join(codex, "config.toml")));
     const isOff = (driver: string, entry: Entry) =>
@@ -655,9 +748,14 @@ const make = Effect.gen(function* () {
             origin = yield* originOf(entry.manifest, ceilings, origins);
             repo = origin === undefined ? undefined : repoLabel(origin);
           }
-          // The user's word counts only where the files give none.
-          const sourceUrl = repo === undefined ? sources.get(name) : undefined;
-          if (sourceUrl !== undefined) repo = repoLabel(sourceUrl);
+          const checkout = repo !== undefined;
+          // A record counts only where the files give no source of their own, and the
+          // installer's lock file only where T3 has none.
+          const record = checkout ? undefined : records.get(name);
+          const known =
+            record?.url || record?.mine ? record : checkout ? undefined : lock.get(name);
+          const sourceUrl = record?.url;
+          if (known?.url !== undefined) repo = repoLabel(known.url);
           const files = new Set(members.map((entry) => identity(entry.manifest)));
           // The name and the whole description of one copy.
           const describes = (skill: Reported) =>
@@ -689,6 +787,7 @@ const make = Effect.gen(function* () {
             ...(description === undefined ? {} : { description: shortened(description) }),
             ...(repo === undefined ? {} : { repo }),
             ...(sourceUrl === undefined ? {} : { sourceUrl }),
+            ...(known?.mine ? { mine: true } : {}),
             ...(author === undefined ? {} : { author }),
             copies: members.map((entry) => ({
               name: entry.name,
@@ -702,6 +801,7 @@ const make = Effect.gen(function* () {
               }),
               removable: isRemovable(entry, byName.get(entry.name)!, needed),
             })),
+            ...(checkout ? { checkout } : {}),
             readBy: [...agents.keys()].flatMap((driver) => {
               const reads = folders.get(driver)!.read;
               const own = members.filter((entry) => reads.includes(entry.folder));
@@ -744,7 +844,9 @@ const make = Effect.gen(function* () {
             summary,
             members,
             declared: [...new Set(members.map((entry) => manifestOf(entry).name ?? entry.name))],
-            cloneUrl: sourceUrl ?? (origin === undefined ? undefined : cloneableUrl(origin)),
+            checkout,
+            record: known,
+            cloneUrl: known?.url ?? (origin === undefined ? undefined : cloneableUrl(origin)),
           };
         }),
       { concurrency: 1 },
@@ -759,11 +861,178 @@ const make = Effect.gen(function* () {
     };
   });
 
+  type Row = Effect.Success<ReturnType<typeof survey>>["rows"][number];
+
+  /** A skill nobody has said anything about the origin of. */
+  const isUnsourced = (row: Row) =>
+    !row.checkout && !row.record?.mine && row.record?.files === undefined;
+
+  /** A regular file of a size worth comparing, or nothing. */
+  const bytesOf = (file: string) =>
+    fs.stat(file).pipe(
+      Effect.flatMap((stat) =>
+        stat.type === "File" && stat.size <= MAX_COPIED_BYTES
+          ? fs.readFile(file)
+          : Effect.undefined,
+      ),
+      Effect.orElseSucceed(() => undefined),
+    );
+
+  /** What each different folder behind a skill holds, as git would identify it. */
+  const localCopies = Effect.fnUntraced(function* (row: Row) {
+    const aliases = new Set([...row.declared, ...row.members.map((entry) => entry.name)]);
+    const folders = new Map(row.members.map((entry) => [entry.realPath, entry.manifest]));
+    return yield* Effect.forEach(
+      folders,
+      ([realPath, manifest]) =>
+        Effect.gen(function* () {
+          const found = yield* filesIn(realPath, MAX_COPIED_FILES);
+          // The SKILL.md can be a link to somewhere else, which the walk leaves alone.
+          const files = [
+            { path: "SKILL.md", absolute: manifest },
+            ...found.files.filter((file) => file.path !== "SKILL.md"),
+          ];
+          let truncated = found.truncated;
+          const read = yield* Effect.forEach(
+            files,
+            (file) =>
+              bytesOf(file.absolute).pipe(
+                Effect.map((data) => {
+                  if (data === undefined) {
+                    truncated = true;
+                    return undefined;
+                  }
+                  return { path: file.path, ids: blobIds(data), bytes: data.length };
+                }),
+              ),
+            { concurrency: 8 },
+          );
+          return {
+            aliases,
+            files: read.flatMap((file) => (file === undefined ? [] : [file])),
+            truncated,
+          } satisfies LocalSkill;
+        }),
+      { concurrency: 4 },
+    );
+  });
+
+  /**
+   * Where the skill came from, out of these repositories: the one that has had its exact
+   * SKILL.md, or else most of its files. Nothing when two do equally well.
+   */
+  const matchAmong = (
+    row: Row,
+    copies: ReadonlyArray<LocalSkill>,
+    indexes: ReadonlyArray<RepositoryIndex>,
+  ) => {
+    const wanted = row.record?.url;
+    const matches = indexes.flatMap((index) => {
+      // A source already named is only looked up in that repository.
+      if (wanted !== undefined && repositoryKey(wanted) !== repositoryKey(index.url)) return [];
+      for (const copy of copies) {
+        const match = matchSkill(copy, index);
+        if (match !== undefined) return [{ index, match }];
+      }
+      return [];
+    });
+    const score = ({ match }: { readonly match: SkillMatch }) =>
+      (match.commit === undefined ? 0 : 1_000_000) + Object.keys(match.files).length;
+    const [best, next] = matches.toSorted((left, right) => score(right) - score(left));
+    return best === undefined || (next !== undefined && score(next) === score(best))
+      ? undefined
+      : best;
+  };
+
+  const stateIn = (
+    row: Row,
+    copies: ReadonlyArray<LocalSkill>,
+    index: RepositoryIndex,
+    match: SkillMatch | undefined,
+  ): SkillUpdate["state"] => {
+    const upstream = upstreamSkill(copies[0]!, index, row.record?.folder ?? match?.folder);
+    if (upstream === undefined) return "missing";
+    const states = copies.map((copy) =>
+      skillState(compareSkill(copy, upstream.skill, row.record?.files)),
+    );
+    return URGENCY.find((state) => states.includes(state))!;
+  };
+
+  /** Keeps what was found, never over what the user said since. */
+  const recordFound = Effect.fnUntraced(function* (
+    found: ReadonlyArray<readonly [string, SourceRecord]>,
+  ) {
+    const records = yield* readRecords;
+    for (const [name, next] of found) {
+      const current = records.get(name);
+      if (current?.mine) continue;
+      if (current?.url !== undefined && repositoryKey(current.url) !== repositoryKey(next.url!)) {
+        continue;
+      }
+      records.set(name, { ...next, url: current?.url ?? next.url! });
+    }
+    yield* writeRecords(records);
+  }, writes.withPermits(1));
+
+  /** Takes no lock when there is nothing to keep, as a scan often finds nothing. */
+  const record = (found: ReadonlyArray<readonly [string, SourceRecord]>) =>
+    found.length === 0 ? Effect.void : recordFound(found);
+
+  const recordOf = (url: string, match: SkillMatch): SourceRecord => ({
+    url,
+    folder: match.folder,
+    ...(match.commit === undefined ? {} : { commit: match.commit }),
+    files: match.files,
+  });
+
+  /** Names the source of new skills from repositories read before, with no network. */
+  const recognise = Effect.fnUntraced(function* (rows: ReadonlyArray<Row>) {
+    const unsourced = rows.filter(isUnsourced);
+    if (unsourced.length === 0) return new Map<string, string>();
+    const indexes = yield* provided(savedIndexes(indexDirectory));
+    const published = new Set(
+      indexes.flatMap((index) =>
+        Object.values(index.skills).flatMap((skill) => Object.keys(skill.manifests)),
+      ),
+    );
+    const matched = yield* Effect.forEach(
+      unsourced,
+      (row) =>
+        Effect.gen(function* () {
+          // Only an exact SKILL.md is worth reading the whole folder for.
+          const manifest = yield* fs
+            .readFile(row.members[0]!.manifest)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (manifest === undefined || !blobIds(manifest).some((id) => published.has(id))) {
+            return [];
+          }
+          const found = matchAmong(row, yield* localCopies(row), indexes);
+          return found === undefined
+            ? []
+            : [[row.summary.name, recordOf(found.index.url, found.match)] as const];
+        }),
+      { concurrency: 8 },
+    );
+    const found = matched.flat();
+    yield* record(found).pipe(Effect.ignore({ log: true }));
+    return new Map(found.map(([name, next]) => [name, next.url!]));
+  });
+
   const list = Effect.fn("SkillLibrary.list")(function* (
     providers: ReadonlyArray<ProviderSummary>,
   ) {
     const { agents, rows } = yield* survey(providers);
-    return { agents, skills: rows.map((row) => row.summary) };
+    const found = yield* recognise(rows);
+    return {
+      agents,
+      skills: rows.map(({ summary }) => {
+        const url = found.get(summary.name);
+        const repo = url === undefined ? undefined : repoLabel(url);
+        return url === undefined || repo === undefined
+          ? summary
+          : { ...summary, repo, sourceUrl: url };
+      }),
+    };
   });
 
   /** The surveyed rows with these names, or an error for the first that isn't there. */
@@ -922,44 +1191,501 @@ const make = Effect.gen(function* () {
     if (url === undefined) {
       return yield* new SkillLibraryError({ reason: "invalidSource", path: input.names[0] });
     }
-    const sources = yield* readSources;
+    const records = yield* readRecords;
     for (const name of input.names) {
-      if (url === "") sources.delete(name);
-      else sources.set(name, url);
+      if (input.mine) records.set(name, { mine: true });
+      else if (url === "") records.delete(name);
+      // A new address says nothing about the version, which the next look finds.
+      else records.set(name, { url });
     }
-    yield* provided(
-      writeFileStringAtomically({
-        filePath: sourcesFile,
-        contents: encodeSources(Object.fromEntries(sources)),
-      }),
-    ).pipe(
-      Effect.mapError(
-        (cause) => new SkillLibraryError({ reason: "failed", path: sourcesFile, cause }),
-      ),
-    );
+    yield* writeRecords(records);
   }, writes.withPermits(1));
+
+  /** Reads each repository once, keyed by its address. */
+  const fetchAll = (urls: ReadonlyArray<string>) =>
+    Effect.forEach(
+      urls,
+      (url) =>
+        provided(fetchIndex(url, indexDirectory)).pipe(
+          Effect.map((index) => [url, index] as const),
+        ),
+      { concurrency: 4 },
+    ).pipe(Effect.map((fetched) => new Map(fetched)));
 
   const checkUpdates = Effect.gen(function* () {
     const { rows } = yield* survey([]);
-    const installed = yield* Effect.forEach(
-      rows.filter((row) => row.cloneUrl !== undefined),
+    const sourced = rows.filter((row) => row.cloneUrl !== undefined);
+    const indexes = yield* fetchAll([...new Set(sourced.map((row) => row.cloneUrl!))]);
+    const checked = yield* Effect.forEach(
+      sourced,
       (row) =>
         Effect.gen(function* () {
-          const texts = yield* Effect.forEach(
-            [...new Set(row.members.map((entry) => entry.manifest))],
-            textOf,
-          );
+          const name = row.summary.name;
+          const index = indexes.get(row.cloneUrl!);
+          if (index === undefined) return { name, state: "unreachable" as const, next: undefined };
+          const copies = yield* localCopies(row);
+          const match = matchAmong(row, copies, [index]);
           return {
-            name: row.summary.name,
-            url: row.cloneUrl!,
-            aliases: new Set([...row.declared, ...row.members.map((entry) => entry.name)]),
-            texts: texts.flatMap((text) => (text === undefined ? [] : [comparableSkill(text)])),
+            name,
+            state: stateIn(row, copies, index, match?.match),
+            // A source set by hand gets its version the first time it is read.
+            next:
+              match === undefined || !isUnsourced(row)
+                ? undefined
+                : recordOf(index.url, match.match),
           };
         }),
-      { concurrency: 16 },
+      { concurrency: 8 },
     );
-    return yield* provided(checkSkillUpdates(installed, (text) => parseManifest(text).name));
+    yield* record(
+      checked.flatMap(({ name, next }) => (next === undefined ? [] : [[name, next] as const])),
+    ).pipe(Effect.ignore({ log: true }));
+    return { results: checked.map(({ name, state }) => ({ name, state })) };
   }).pipe(Effect.withSpan("SkillLibrary.checkUpdates"));
+
+  /** The origin of a checkout in a project that holds one of these exact SKILL.md files. */
+  const originsInProjects = Effect.fnUntraced(function* (
+    projects: ReadonlyArray<string>,
+    wanted: ReadonlySet<string>,
+  ) {
+    const { home } = yield* roots;
+    const ceilings = new Set([identity((yield* follow(home)).path)]);
+    const known = new Map<string, string | undefined>();
+    const urls = new Set<string>();
+    for (const project of projects) {
+      let visited = 0;
+      const walk: (directory: string, depth: number) => Effect.Effect<void> = Effect.fnUntraced(
+        function* (directory: string, depth: number) {
+          if (visited++ >= MAX_PROJECT_FOLDERS) return;
+          const names = yield* fs.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
+          for (const name of names) {
+            if (IGNORED_ENTRIES.has(name)) continue;
+            const child = path.join(directory, name);
+            // A link could lead anywhere, and back.
+            if (Option.isSome(yield* linkTarget(child))) continue;
+            const stat = yield* fs.stat(child).pipe(Effect.orElseSucceed(() => undefined));
+            if (stat?.type === "Directory" && depth < PROJECT_DEPTH) {
+              yield* walk(child, depth + 1);
+            } else if (name === "SKILL.md" && stat?.type === "File") {
+              const data = yield* fs.readFile(child).pipe(Effect.orElseSucceed(() => undefined));
+              if (data === undefined || !blobIds(data).some((id) => wanted.has(id))) continue;
+              const origin = yield* originOf(child, ceilings, known);
+              const url = origin === undefined ? undefined : cloneableUrl(origin);
+              if (url !== undefined) urls.add(url);
+            }
+          }
+        },
+      );
+      yield* walk(project, 0);
+    }
+    return [...urls];
+  });
+
+  /** The repositories this machine already names, before anything is fetched. */
+  const knownRepositories = Effect.fnUntraced(function* (
+    rows: ReadonlyArray<Row>,
+    candidates: ReadonlyArray<Row>,
+    projects: ReadonlyArray<string>,
+  ) {
+    const { claude } = yield* roots;
+    const marketplaces = path.join(claude, "plugins", "marketplaces");
+    const fromPlugins = yield* Effect.forEach(
+      yield* fs.readDirectory(marketplaces).pipe(Effect.orElseSucceed(() => [])),
+      (name) =>
+        textOf(path.join(marketplaces, name, ".git", "config")).pipe(
+          Effect.map((config) => {
+            const origin = config === undefined ? undefined : originUrl(config);
+            return origin === undefined ? undefined : cloneableUrl(origin);
+          }),
+        ),
+    );
+    const manifests = yield* Effect.forEach(candidates, (row) =>
+      fs.readFile(row.members[0]!.manifest).pipe(
+        Effect.map(blobIds),
+        Effect.orElseSucceed(() => []),
+      ),
+    );
+    const urls = [
+      // What skills already name, then checkouts known to hold one of these.
+      ...rows.flatMap((row) => row.cloneUrl ?? []),
+      ...(yield* originsInProjects(projects, new Set(manifests.flat()))),
+      ...fromPlugins.flatMap((url) => url ?? []),
+    ];
+    const distinct = new Map(urls.map((url) => [repositoryKey(url), url] as const).toReversed());
+    return [...distinct.values()].toReversed().slice(0, MAX_REPOSITORIES);
+  });
+
+  const findSources = Effect.fn("SkillLibrary.findSources")(function* (
+    input: SkillLibraryFindSourcesInput,
+    projects: ReadonlyArray<string>,
+  ) {
+    const named = input.repository === undefined ? undefined : parseSource(input.repository);
+    if (input.repository !== undefined && named === undefined) {
+      return yield* new SkillLibraryError({ reason: "invalidSource", path: "" });
+    }
+    const { rows } = yield* survey([]);
+    const candidates = rows.filter(isUnsourced);
+    const urls =
+      named !== undefined ? [named] : yield* knownRepositories(rows, candidates, projects);
+    const indexes = yield* fetchAll(urls);
+    const read = [...indexes.values()].flatMap((index) => index ?? []);
+    const matched = yield* Effect.forEach(
+      candidates,
+      (row) =>
+        Effect.gen(function* () {
+          const copies = yield* localCopies(row);
+          const found = matchAmong(row, copies, read);
+          if (found === undefined) return [];
+          return [
+            {
+              name: row.summary.name,
+              next: recordOf(found.index.url, found.match),
+              result: {
+                name: row.summary.name,
+                repo: repoLabel(found.index.url) ?? found.index.url,
+                state: stateIn(row, copies, found.index, found.match),
+              },
+            },
+          ];
+        }),
+      { concurrency: 8 },
+    );
+    const found = matched.flat();
+    yield* record(found.map(({ name, next }) => [name, next] as const));
+    const recorded = new Set(found.map(({ name }) => name));
+    return {
+      found: found.map(({ result }) => result),
+      unreachable: urls.flatMap((url) =>
+        indexes.get(url) === undefined ? [repoLabel(url) ?? url] : [],
+      ),
+      remaining: candidates.filter(
+        (row) => row.summary.repo === undefined && !recorded.has(row.summary.name),
+      ).length,
+    };
+  });
+
+  /** Whether the folder sits in a repository of its own, which git should be moving. */
+  const inCheckout = Effect.fnUntraced(function* (folder: string) {
+    const { agents, home } = yield* roots;
+    // A skill folder or home that is itself a checkout is the user keeping their files.
+    const ceilings = new Set(
+      yield* Effect.forEach(
+        [home, ...[...agents.values()].flatMap((agent) => agent.read)],
+        (directory) => follow(directory).pipe(Effect.map((reached) => identity(reached.path))),
+      ),
+    );
+    for (
+      let directory = folder;
+      !ceilings.has(identity(directory)) && directory !== path.dirname(directory);
+      directory = path.dirname(directory)
+    ) {
+      const marker = path.join(directory, ".git");
+      if (yield* fs.exists(marker).pipe(Effect.orElseSucceed(() => true))) return true;
+    }
+    return false;
+  });
+
+  /** One folder behind a skill and what the source has changed about it. */
+  interface PlannedCopy {
+    readonly folder: string;
+    readonly changes: ReadonlyArray<FileChange>;
+    readonly blocked?: SkillUpdateBlock;
+  }
+
+  const planCopies = Effect.fnUntraced(function* (row: Row, index: RepositoryIndex) {
+    const copies = yield* localCopies(row);
+    const folders = [...new Set(row.members.map((entry) => entry.realPath))];
+    const match = matchAmong(row, copies, [index]);
+    const upstream = upstreamSkill(copies[0]!, index, row.record?.folder ?? match?.match.folder);
+    if (upstream === undefined) return undefined;
+    const head = Object.keys(upstream.skill.head!);
+    const planned = yield* Effect.forEach(folders, (folder, position) =>
+      Effect.gen(function* () {
+        const copy = copies[position]!;
+        const changes = compareSkill(copy, upstream.skill, row.record?.files);
+        const manifest = row.members.find((entry) => entry.realPath === folder)!.manifest;
+        const written = changes.filter((change) => change.theirs);
+        const block = Effect.gen(function* () {
+          if (isManagedFile(manifest)) return "managed" as const;
+          if (yield* inCheckout(folder)) return "checkout" as const;
+          if (copy.truncated || head.length > MAX_COPIED_FILES) return "tooLarge" as const;
+          // A name from the repository must stay inside, and nothing may be a link.
+          if (manifest !== path.join(folder, "SKILL.md")) return "linked" as const;
+          for (const change of written) {
+            if (!staysInside(change.path)) return "linked" as const;
+            if (yield* provided(leavesFolder(folder, change.path))) return "linked" as const;
+          }
+          return undefined;
+        });
+        const blocked = yield* block;
+        return {
+          folder,
+          changes,
+          ...(blocked === undefined ? {} : { blocked }),
+        } satisfies PlannedCopy;
+      }),
+    );
+    return { upstream, copies: planned };
+  });
+
+  /** What to say about a skill that can't be planned at all. */
+  const unplannable = (row: Row): SkillUpdateBlock | undefined =>
+    row.checkout ? "checkout" : row.cloneUrl === undefined ? "noSource" : undefined;
+
+  /** A copy is out of date when the source moved past more than files it never had. */
+  const outdated = (copy: PlannedCopy) =>
+    copy.changes.some((change) => change.theirs && !change.added);
+
+  const planUpdate = Effect.fn("SkillLibrary.planUpdate")(function* (
+    input: SkillLibraryPlanUpdateInput,
+  ) {
+    const { selected } = yield* rowsNamed(input.names);
+    const indexes = yield* fetchAll([
+      ...new Set(selected.flatMap((row) => (unplannable(row) ? [] : [row.cloneUrl!]))),
+    ]);
+    const plans = yield* Effect.forEach(selected, (row) =>
+      Effect.gen(function* () {
+        const name = row.summary.name;
+        const repo = row.summary.repo === undefined ? {} : { repo: row.summary.repo };
+        const stop = (blocked: SkillUpdateBlock): SkillUpdatePlan => ({
+          name,
+          ...repo,
+          files: [],
+          blocked,
+        });
+        const early = unplannable(row);
+        if (early !== undefined) return stop(early);
+        const index = indexes.get(row.cloneUrl!);
+        if (index === undefined) return stop("unreachable");
+        const planned = yield* planCopies(row, index);
+        if (planned === undefined) return stop("missing");
+        const open = planned.copies.filter((copy) => copy.blocked === undefined);
+        if (open.length === 0) return stop(planned.copies[0]!.blocked!);
+        const head = planned.upstream.skill.head!;
+        const files = new Map<string, SkillUpdatePlan["files"][number]>();
+        for (const change of open.filter(outdated).flatMap((copy) => copy.changes)) {
+          const kind = !change.theirs
+            ? "keep"
+            : !Object.hasOwn(head, change.path)
+              ? "remove"
+              : change.added
+                ? "add"
+                : "change";
+          const seen = files.get(change.path);
+          files.set(change.path, {
+            path: change.path,
+            // One copy lacking a file the others have is still a change to them.
+            change: seen !== undefined && seen.change !== "keep" ? seen.change : kind,
+            runnable:
+              kind !== "keep" &&
+              kind !== "remove" &&
+              (SCRIPT.test(change.path) || head[change.path]!.executable),
+            conflict: (change.mine && change.theirs) || seen?.conflict === true,
+          });
+        }
+        return {
+          name,
+          ...repo,
+          commit: index.commit,
+          files: [...files.values()].toSorted((left, right) =>
+            left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+          ),
+        } satisfies SkillUpdatePlan;
+      }),
+    );
+    return { plans };
+  });
+
+  const update = Effect.fn("SkillLibrary.update")(function* (input: SkillLibraryUpdateInput) {
+    const { selected } = yield* rowsNamed(input.updates.map((entry) => entry.name));
+    const wanted = new Map(input.updates.map((entry) => [entry.name, entry.commit]));
+    const pending: Array<FileWrite> = [];
+    const updated: Array<string> = [];
+    const left: Array<SkillLibraryUpdateResult["left"][number]> = [];
+    const next = new Map<string, SourceRecord>();
+    const byUrl = Map.groupBy(selected, (row) => (unplannable(row) ? "" : row.cloneUrl!));
+
+    // Everything to write is read before anything is written.
+    yield* Effect.forEach(
+      byUrl,
+      ([url, rows]) =>
+        Effect.gen(function* () {
+          const leave = (row: Row, reason: SkillLibraryUpdateResult["left"][number]["reason"]) =>
+            left.push({ name: row.summary.name, reason });
+          if (url === "") {
+            for (const row of rows) leave(row, unplannable(row)!);
+            return;
+          }
+          yield* provided(
+            withClone(url, ({ directory, git }) =>
+              Effect.gen(function* () {
+                const index = yield* indexClone(url, git);
+                // Which copies get which files, before any of them are downloaded.
+                const ready = [];
+                const wantedFiles = new Map<string, string>();
+                for (const row of rows) {
+                  // Never anything but what was shown.
+                  if (wanted.get(row.summary.name) !== index.commit) {
+                    leave(row, "moved");
+                    continue;
+                  }
+                  const planned = yield* planCopies(row, index);
+                  if (planned === undefined) {
+                    leave(row, "missing");
+                    continue;
+                  }
+                  const { folder: from, skill } = planned.upstream;
+                  const head = skill.head!;
+                  const open: Array<PlannedCopy> = [];
+                  let held = false;
+                  for (const copy of planned.copies) {
+                    const conflicts = copy.changes.some((change) => change.mine && change.theirs);
+                    const reason =
+                      copy.blocked ??
+                      (conflicts && !input.replaceEdited ? ("edited" as const) : undefined);
+                    if (!outdated(copy)) continue;
+                    if (reason === undefined) open.push(copy);
+                    else {
+                      held = true;
+                      leave(row, reason);
+                    }
+                  }
+                  if (open.length === 0) continue;
+                  const needed = [
+                    ...new Set(
+                      open.flatMap((copy) =>
+                        copy.changes.flatMap((change) =>
+                          change.theirs && Object.hasOwn(head, change.path) ? [change.path] : [],
+                        ),
+                      ),
+                    ),
+                  ];
+                  const inRepository = (file: string) => (from === "" ? file : `${from}/${file}`);
+                  for (const file of needed) {
+                    wantedFiles.set(inRepository(file), head[file]!.blob);
+                  }
+                  ready.push({ row, from, skill, head, open, held, needed, inRepository });
+                }
+                yield* checkoutFiles(git, wantedFiles);
+                for (const { row, from, skill, head, open, held, needed, inRepository } of ready) {
+                  const contents = new Map<string, Uint8Array>();
+                  let bytes = 0;
+                  for (const file of needed) {
+                    const data = yield* bytesOf(path.join(directory, inRepository(file)));
+                    // What is written must be exactly what the repository holds.
+                    if (data === undefined || !blobIds(data).includes(head[file]!.blob)) break;
+                    bytes += data.length;
+                    contents.set(file, data);
+                  }
+                  if (contents.size !== needed.length || bytes > MAX_COPIED_BYTES) {
+                    leave(row, "tooLarge");
+                    continue;
+                  }
+                  for (const copy of open) {
+                    for (const change of copy.changes) {
+                      if (!change.theirs) continue;
+                      const data = contents.get(change.path);
+                      pending.push({
+                        folder: copy.folder,
+                        path: change.path,
+                        ...(data === undefined
+                          ? {}
+                          : { data, executable: head[change.path]!.executable }),
+                      });
+                    }
+                  }
+                  updated.push(row.summary.name);
+                  // A copy left behind is still measured from the version it came from.
+                  if (held) continue;
+                  const manifest = head["SKILL.md"]!.blob;
+                  const commit = skill.manifests[manifest];
+                  const had = new Set([
+                    ...Object.keys(row.record?.files ?? {}),
+                    ...needed,
+                    ...(yield* localCopies(row)).flatMap((copy) =>
+                      copy.files.map((file) => file.path),
+                    ),
+                  ]);
+                  next.set(row.summary.name, {
+                    url: row.cloneUrl!,
+                    folder: from,
+                    ...(commit === undefined ? {} : { commit }),
+                    files: Object.fromEntries(
+                      Object.entries(head).flatMap(([file, entry]) =>
+                        had.has(file) ? [[file, entry.blob] as const] : [],
+                      ),
+                    ),
+                  });
+                }
+              }),
+            ),
+          ).pipe(
+            Effect.catchTags({
+              // Nothing of this repository's was queued: its files are read after the download.
+              RepositoryUnreachable: () =>
+                Effect.sync(() => {
+                  for (const row of rows) {
+                    if (left.every((one) => one.name !== row.summary.name)) {
+                      leave(row, "unreachable");
+                    }
+                  }
+                }),
+            }),
+            Effect.mapError(
+              (cause) =>
+                new SkillLibraryError({ reason: "failed", path: rows[0]!.summary.name, cause }),
+            ),
+          );
+        }),
+      { concurrency: 4, discard: true },
+    );
+
+    if (pending.length === 0) return { updated: [], left };
+    // Repositories finish in any order.
+    updated.sort();
+    const id = NodeCrypto.randomUUID();
+    const records = yield* readRecords;
+    const before = updated.map((name) => {
+      const record = records.get(name);
+      return record === undefined ? { name } : { name, record };
+    });
+    yield* provided(applyWrites(path.join(keptDirectory, id), pending, before)).pipe(
+      Effect.mapError(
+        (cause) => new SkillLibraryError({ reason: "failed", path: updated.join(", "), cause }),
+      ),
+      // A client that goes away midway must not leave half an update.
+      Effect.uninterruptible,
+    );
+    for (const [name, record] of next) records.set(name, record);
+    yield* writeRecords(records);
+    return { updated, left, id } satisfies SkillLibraryUpdateResult;
+    // Held from the first read, so nothing T3 writes can land between comparing and writing.
+  }, writes.withPermits(1));
+
+  const undoUpdate = Effect.fn("SkillLibrary.undoUpdate")(function* (
+    input: SkillLibraryUndoUpdateInput,
+  ) {
+    const { display } = yield* roots;
+    // The id names a folder here, so nothing but an id may be one.
+    if (!/^[0-9a-f-]{36}$/.test(input.id)) {
+      return yield* new SkillLibraryError({ reason: "notFound", path: input.id });
+    }
+    const result = yield* provided(revertWrites(path.join(keptDirectory, input.id))).pipe(
+      Effect.mapError(
+        (cause) => new SkillLibraryError({ reason: "failed", path: input.id, cause }),
+      ),
+      Effect.uninterruptible,
+    );
+    if (result.changed !== undefined) {
+      return yield* new SkillLibraryError({ reason: "changed", path: display(result.changed) });
+    }
+    const records = yield* readRecords;
+    for (const { name, record } of result.records) {
+      if (record === undefined) records.delete(name);
+      else records.set(name, record);
+    }
+    yield* writeRecords(records);
+  }, writes.withPermits(1));
 
   const link = Effect.fn("SkillLibrary.link")(function* (input: SkillLibraryLinkInput) {
     const { agents, display } = yield* roots;
@@ -1248,6 +1974,213 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.uninterruptible);
   }, writes.withPermits(1));
 
+  /** The folder name a skill is installed under: its own, or the repository's for one at the top. */
+  const installName = (folder: string, url: string) =>
+    folder === ""
+      ? (repoLabel(url)?.split("/").pop() ?? "")
+      : folder.slice(folder.lastIndexOf("/") + 1);
+
+  /** The skills in an index, one for each name: a repository often carries a copy per agent. */
+  const installable = (index: RepositoryIndex) => {
+    const byName = new Map<string, string>();
+    for (const folder of Object.keys(index.skills).toSorted(
+      (left, right) =>
+        Number(left.startsWith(".")) - Number(right.startsWith(".")) ||
+        left.length - right.length ||
+        (left < right ? -1 : 1),
+    )) {
+      const name = installName(folder, index.url);
+      if (index.skills[folder]!.head === undefined || !FOLDER_NAME.test(name)) continue;
+      if (!byName.has(name)) byName.set(name, folder);
+    }
+    return byName;
+  };
+
+  const unreachable = (path: string) => new SkillLibraryError({ reason: "unreachable", path });
+
+  const repository = Effect.fn("SkillLibrary.repository")(function* (
+    input: SkillLibraryRepositoryInput,
+  ) {
+    const url = parseSource(input.repository);
+    if (url === undefined)
+      return yield* new SkillLibraryError({ reason: "invalidSource", path: "" });
+    const { rows } = yield* survey([]);
+    const have = new Set(rows.flatMap((row) => [row.summary.name, ...row.declared]));
+    return yield* provided(
+      withClone(url, ({ directory, git }) =>
+        Effect.gen(function* () {
+          const index = yield* indexClone(url, git);
+          yield* keepIndex(index, indexDirectory);
+          const all = [...installable(index)];
+          const listed = all.slice(0, MAX_LISTED_SKILLS);
+          const file = (folder: string) => (folder === "" ? "SKILL.md" : `${folder}/SKILL.md`);
+          // Only the SKILL.md of each, for the name and description.
+          yield* git([
+            "checkout",
+            "--quiet",
+            "HEAD",
+            "--",
+            ...listed.map(([, folder]) => `:(literal)${file(folder)}`),
+          ]);
+          const skills = yield* Effect.forEach(
+            listed,
+            ([name, folder]) =>
+              Effect.gen(function* () {
+                const text = yield* textOf(path.join(directory, file(folder)));
+                const manifest = parseManifest(text ?? "");
+                const head = index.skills[folder]!.head!;
+                const paths = Object.keys(head);
+                return {
+                  folder,
+                  name,
+                  ...(manifest.description === undefined
+                    ? {}
+                    : { description: shortened(manifest.description) }),
+                  files: paths.length,
+                  runnable: paths.filter((entry) => SCRIPT.test(entry) || head[entry]!.executable),
+                  installed:
+                    have.has(name) || (manifest.name !== undefined && have.has(manifest.name)),
+                };
+              }),
+            { concurrency: 8 },
+          );
+          return {
+            repo: repoLabel(url) ?? url,
+            commit: index.commit,
+            skills: skills.toSorted((left, right) => (left.name < right.name ? -1 : 1)),
+            truncated: all.length > listed.length,
+          } satisfies SkillLibraryRepository;
+        }),
+      ),
+    ).pipe(
+      Effect.catchTags({
+        RepositoryUnreachable: () => Effect.fail(unreachable(repoLabel(url) ?? "")),
+        PlatformError: (cause) =>
+          Effect.fail(new SkillLibraryError({ reason: "failed", path: "", cause })),
+      }),
+    );
+  });
+
+  const addFromRepository = Effect.fn("SkillLibrary.addFromRepository")(function* (
+    input: SkillLibraryAddInput,
+  ) {
+    const url = parseSource(input.repository);
+    if (url === undefined)
+      return yield* new SkillLibraryError({ reason: "invalidSource", path: "" });
+    const { agents } = yield* roots;
+    const [first, ...others] = [...new Set(input.drivers)];
+    if (!agents.has(first!) || others.some((driver) => !agents.has(driver))) {
+      return yield* new SkillLibraryError({ reason: "unsupportedAgent", path: input.folders[0] });
+    }
+    // Read and checked completely before anything is installed.
+    const ready = yield* provided(
+      withClone(url, ({ directory, git }) =>
+        Effect.gen(function* () {
+          const index = yield* indexClone(url, git);
+          const found: Array<{
+            name: string;
+            files: Array<{ path: string; data: Uint8Array; executable: boolean }>;
+            record: SourceRecord;
+          }> = [];
+          const left: Array<SkillLibraryAddResult["left"][number]> = [];
+          const names = installable(index);
+          const chosen = [];
+          const wantedFiles = new Map<string, string>();
+          for (const folder of input.folders) {
+            const name = installName(folder, url);
+            const skill = index.skills[folder];
+            if (index.commit !== input.commit) {
+              left.push({ name, reason: "moved" });
+              continue;
+            }
+            if (skill?.head === undefined || names.get(name) !== folder) {
+              left.push({ name, reason: "missing" });
+              continue;
+            }
+            const head = Object.entries(skill.head);
+            if (head.length > MAX_COPIED_FILES || !head.every(([file]) => staysInside(file))) {
+              left.push({ name, reason: "tooLarge" });
+              continue;
+            }
+            const inRepository = (file: string) => (folder === "" ? file : `${folder}/${file}`);
+            chosen.push({ name, folder, skill, head, inRepository });
+            for (const [file, entry] of head) wantedFiles.set(inRepository(file), entry.blob);
+          }
+          yield* checkoutFiles(git, wantedFiles);
+          for (const { name, folder, skill, head, inRepository } of chosen) {
+            const files: Array<{ path: string; data: Uint8Array; executable: boolean }> = [];
+            let bytes = 0;
+            let unreadable = false;
+            for (const [file, entry] of head) {
+              const data = yield* bytesOf(path.join(directory, inRepository(file)));
+              // Exactly what the repository holds, or nothing.
+              if (data === undefined || !blobIds(data).includes(entry.blob)) {
+                unreadable = true;
+                break;
+              }
+              bytes += data.length;
+              files.push({ path: file, data, executable: entry.executable });
+            }
+            if (unreadable || !files.some((file) => file.path === "SKILL.md")) {
+              left.push({ name, reason: "unreadable" });
+            } else if (bytes > MAX_COPIED_BYTES) left.push({ name, reason: "tooLarge" });
+            else {
+              const commit = skill.manifests[skill.head!["SKILL.md"]!.blob];
+              found.push({
+                name,
+                files,
+                record: {
+                  url,
+                  folder,
+                  ...(commit === undefined ? {} : { commit }),
+                  files: Object.fromEntries(head.map(([file, entry]) => [file, entry.blob])),
+                },
+              });
+            }
+          }
+          return { found, left };
+        }),
+      ),
+    ).pipe(
+      Effect.catchTags({
+        RepositoryUnreachable: () => Effect.fail(unreachable(repoLabel(url) ?? "")),
+        PlatformError: (cause) =>
+          Effect.fail(new SkillLibraryError({ reason: "failed", path: "", cause })),
+      }),
+    );
+
+    const added: Array<{ name: string; path: string }> = [];
+    const left = [...ready.left];
+    for (const skill of ready.found) {
+      // Never empty: only a folder with a SKILL.md got this far.
+      const [manifest, ...rest] = skill.files.map((file) => ({
+        path: file.path,
+        base64: Base64.encode(file.data),
+        executable: file.executable,
+      }));
+      const installed = yield* install({
+        folder: skill.name,
+        driver: first!,
+        files: [manifest!, ...rest],
+      }).pipe(Effect.result);
+      if (Result.isFailure(installed)) {
+        left.push({
+          name: skill.name,
+          reason: installed.failure.reason === "occupied" ? "occupied" : "tooLarge",
+        });
+        continue;
+      }
+      // An agent that already reads the folder it went into has it.
+      const into = agents.get(first!)!.linkInto;
+      for (const driver of others.filter((other) => !agents.get(other)!.read.includes(into))) {
+        yield* link({ name: skill.name, driver, from: installed.success.path }).pipe(Effect.ignore);
+      }
+      yield* record([[skill.name, skill.record]]).pipe(Effect.ignore({ log: true }));
+      added.push({ name: skill.name, path: installed.success.path });
+    }
+    return { added, left };
+  });
+
   return SkillLibrary.of({
     list,
     link,
@@ -1262,6 +2195,12 @@ const make = Effect.gen(function* () {
     restore,
     setSource,
     checkUpdates,
+    findSources,
+    planUpdate,
+    repository,
+    addFromRepository,
+    update,
+    undoUpdate,
   });
 });
 

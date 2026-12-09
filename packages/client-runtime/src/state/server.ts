@@ -2064,6 +2064,30 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:skill-library-check-updates",
       tag: WS_METHODS.skillLibraryCheckUpdates,
     }),
+    skillLibraryFindSources: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-find-sources",
+      tag: WS_METHODS.skillLibraryFindSources,
+    }),
+    skillLibraryPlanUpdate: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-plan-update",
+      tag: WS_METHODS.skillLibraryPlanUpdate,
+    }),
+    skillLibraryRepository: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-repository",
+      tag: WS_METHODS.skillLibraryRepository,
+    }),
+    skillLibraryAddFromRepository: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-add-from-repository",
+      tag: WS_METHODS.skillLibraryAddFromRepository,
+    }),
+    skillLibraryUpdate: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-update",
+      tag: WS_METHODS.skillLibraryUpdate,
+    }),
+    skillLibraryUndoUpdate: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:skill-library-undo-update",
+      tag: WS_METHODS.skillLibraryUndoUpdate,
+    }),
     mcpGatewaySignInStart: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:mcp-gateway-sign-in-start",
       tag: WS_METHODS.mcpGatewaySignInStart,

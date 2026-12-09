@@ -1,4 +1,10 @@
-import { AuthSettingsWriteScope, type EnvironmentId, type SkillBinEntry } from "@t3tools/contracts";
+import {
+  AuthSettingsWriteScope,
+  type EnvironmentId,
+  type SkillBinEntry,
+  type SkillLibraryFindSourcesResult,
+  type SkillSummary,
+} from "@t3tools/contracts";
 import { mergeProjectDisabledSkills } from "@t3tools/shared/projectSettings";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -29,11 +35,14 @@ import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { DeviceTable, useDeviceLists, useOtherDevices, useSkillCopy } from "./SkillDevices";
+import { AddFromRepositoryDialog } from "./SkillRepository";
+import { useSkillUpdate } from "./SkillUpdates";
 import { SkillPage } from "./SkillPage";
 import { useSettingsScope } from "./SettingsScopeContext";
 import {
   filterSkills,
   groupSkills,
+  canUpdateHere,
   namesToSwitchOff,
   settledHistory,
   sortByUsage,
@@ -111,6 +120,11 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [updates, setUpdates] = useState<ReadonlyMap<string, SkillUpdateState> | null>(null);
   const [checking, setChecking] = useState(false);
+  const [finding, setFinding] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const setSource = useAtomCommand(serverEnvironment.skillLibrarySetSource, {
+    reportFailure: false,
+  });
   const [showRemoved, setShowRemoved] = useState(false);
   const [sourceTarget, setSourceTarget] = useState<SourceTarget | null>(null);
   const registry = useContext(RegistryContext);
@@ -164,13 +178,25 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
   const showDevices = acrossDevices && others.length > 0;
   const deviceLists = useDeviceLists([here, ...others]);
   const copy = useSkillCopy(refresh);
+  const update = useSkillUpdate(environmentId, (current) => {
+    const mark = (states: ReadonlyArray<readonly [string, SkillUpdateState]>) => {
+      setUpdates((checked) => (checked === null ? null : new Map([...checked, ...states])));
+      refresh();
+    };
+    const before = current.flatMap((name) => {
+      const state = updates?.get(name);
+      return state === undefined ? [] : [[name, state] as const];
+    });
+    mark(current.map((name) => [name, "current"] as const));
+    return () => mark(before);
+  });
   const data = query.data;
   const agents = data?.agents ?? [];
   const usage = usageBySkill(usageQuery.data);
   const filterLabels: Partial<Record<SkillFilter, string>> = {
     all: gt`All skills`,
     off: gt`Turned off`,
-    ...(updates === null ? {} : { outdated: gt`Differs from source` }),
+    ...(updates === null ? {} : { outdated: gt`Has updates` }),
     missing: gt`Missing from an agent`,
     every: gt`In every agent`,
     differ: gt`Copies differ`,
@@ -213,8 +239,11 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
       if (target !== undefined) void copy.start(skill, here, target);
     },
     onSetSource: setSourceTarget,
+    onUpdate: (skills) => void update.start(skills),
+    onSetMine: (skill, mine) => void setMine(skill, mine),
     onChanged: refresh,
   };
+  const updatable = items.filter((skill) => canUpdateHere(skill, updates?.get(skill.name)));
   const searching = search.trim() !== "";
   const { groups, loose } = grouped
     ? groupSkills(shown, items, usage)
@@ -223,6 +252,24 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
   const split = (usageQuery.data?.history.length ?? 0) > 0;
   const used = split ? loose.filter((skill) => usage.has(skill.name)) : loose;
   const unused = split ? loose.filter((skill) => !usage.has(skill.name)) : [];
+
+  const setMine = async (skill: SkillSummary, mine: boolean) => {
+    const result = await setSource({
+      environmentId,
+      input: { names: [skill.name], url: "", mine },
+    });
+    if (result._tag === "Failure") {
+      toastManager.add({
+        type: "error",
+        title: gt`Couldn't change ${{ skill: skill.name }}`,
+        description: formatEnvironmentQueryError(result.cause, m),
+      });
+      return;
+    }
+    setUpdates(null);
+    setFilter("all");
+    refresh();
+  };
 
   const check = async () => {
     setChecking(true);
@@ -245,7 +292,7 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
       title:
         states.size === 0
           ? gt`No skill names a source to check`
-          : gt`${{ differs: count("differs") }} of ${{ total: states.size }} differ from their source`,
+          : gt`${{ count: count("behind") + count("differs") }} of ${{ total: states.size }} have updates`,
       description:
         states.size === 0
           ? gt`Set one from a skill's menu.`
@@ -326,6 +373,25 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
             {idle.length > 0 && recordedSince !== undefined ? (
               <Button variant="outline" size="sm" onClick={trim}>
                 {gt`Trim unused (${{ count: idle.length }})`}
+              </Button>
+            ) : null}
+            <Button variant="outline" size="sm" onClick={() => setAdding(true)}>
+              <T>Add from repository</T>
+            </Button>
+            {updatable.length > 0 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={update.planning}
+                onClick={() => void update.start(updatable)}
+              >
+                {update.planning ? <Spinner size="sm" tone="muted" /> : null}
+                {gt`Update (${{ count: updatable.length }})…`}
+              </Button>
+            ) : null}
+            {items.some((skill) => skill.repo === undefined && !skill.mine) ? (
+              <Button variant="outline" size="sm" onClick={() => setFinding(true)}>
+                <T>Find sources</T>
               </Button>
             ) : null}
             <Button variant="outline" size="sm" disabled={checking} onClick={() => void check()}>
@@ -492,6 +558,35 @@ function SkillList({ environmentId }: { readonly environmentId: EnvironmentId })
         onSave={actions.save}
       />
       {copy.dialog}
+      {update.dialog}
+      {adding ? (
+        <AddFromRepositoryDialog
+          environmentId={environmentId}
+          agents={agents}
+          onClose={() => setAdding(false)}
+          onAdded={() => {
+            // The list gained skills, and what was checked says nothing about them.
+            setUpdates(null);
+            refresh();
+          }}
+        />
+      ) : null}
+      {finding ? (
+        <FindSourcesDialog
+          environmentId={environmentId}
+          onClose={() => setFinding(false)}
+          onFound={(found) => {
+            // A search says how what it found stands, so show that at once.
+            setUpdates(
+              new Map([
+                ...(updates ?? []),
+                ...found.map((item) => [item.name, item.state] as const),
+              ]),
+            );
+            refresh();
+          }}
+        />
+      ) : null}
       <SourceDialog
         key={sourceTarget?.names.join("/") ?? ""}
         environmentId={environmentId}
@@ -546,6 +641,104 @@ function RemovedSkills({
   );
 }
 
+function FindSourcesDialog({
+  environmentId,
+  onClose,
+  onFound,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly onClose: () => void;
+  readonly onFound: (found: SkillLibraryFindSourcesResult["found"]) => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const findSources = useAtomCommand(serverEnvironment.skillLibraryFindSources, {
+    reportFailure: false,
+  });
+  const [repository, setRepository] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const find = async (event: FormEvent) => {
+    event.preventDefault();
+    setSearching(true);
+    setError(null);
+    const named = repository.trim();
+    const result = await findSources({
+      environmentId,
+      input: named === "" ? {} : { repository: named },
+    });
+    setSearching(false);
+    if (result._tag === "Failure") {
+      setError(formatEnvironmentQueryError(result.cause, m));
+      return;
+    }
+    const { found, remaining, unreachable } = result.value;
+    onFound(found);
+    toastManager.add({
+      type: unreachable.length > 0 && found.length === 0 ? "warning" : "success",
+      title: gt`Found a source for ${{ count: found.length }} skills`,
+      description: [
+        remaining === 0 ? "" : gt`${{ count: remaining }} still have none.`,
+        unreachable.length === 0
+          ? ""
+          : gt`Couldn't read ${{ repositories: unreachable.join(", ") }}.`,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    });
+    // Another repository is often next.
+    if (named === "") onClose();
+    else setRepository("");
+  };
+  return (
+    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+      <DialogPopup>
+        <form className="flex min-h-0 flex-col" onSubmit={(event) => void find(event)}>
+          <DialogHeader>
+            <DialogTitle>
+              <T>Find sources</T>
+            </DialogTitle>
+            <DialogDescription>
+              <T>
+                T3 Code looks for your skills' files in a repository and records which version each
+                one is. Name one, or leave this empty to try the repositories this environment
+                already points to. No skill file is changed.
+              </T>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <Input
+              nativeInput
+              autoFocus
+              aria-label={gt`Repository`}
+              placeholder="owner/repo"
+              value={repository}
+              onChange={(event) => {
+                setRepository(event.target.value);
+                setError(null);
+              }}
+            />
+            {error === null ? null : (
+              <p role="alert" className="pt-2 text-xs text-destructive-foreground">
+                {error}
+              </p>
+            )}
+          </DialogPanel>
+          <DialogFooter>
+            <DialogClose render={<Button variant="outline" type="button" />}>
+              <T>Close</T>
+            </DialogClose>
+            <Button type="submit" disabled={searching}>
+              {searching ? <Spinner size="sm" tone="muted" /> : null}
+              <T>Find</T>
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
+
 function SourceDialog({
   environmentId,
   target,
@@ -584,7 +777,7 @@ function SourceDialog({
   return (
     <Dialog open={target !== null} onOpenChange={(open) => (open ? undefined : onClose())}>
       <DialogPopup>
-        <form onSubmit={(event) => void save(event)}>
+        <form className="flex min-h-0 flex-col" onSubmit={(event) => void save(event)}>
           <DialogHeader>
             <DialogTitle>
               <T>Where did it come from?</T>

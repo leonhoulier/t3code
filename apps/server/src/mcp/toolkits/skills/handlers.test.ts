@@ -53,6 +53,27 @@ const layerSkills = McpToolAccess.HandlersLayer.layer(SkillHandlers.layer).pipe(
         SecureRandom.make((size) => new Uint8Array(size).fill(7)),
       ),
       Layer.mock(SkillLibrary.SkillLibrary)({
+        repository: () =>
+          Effect.succeed({
+            repo: "owner/skills",
+            commit: "a".repeat(40),
+            skills: [
+              {
+                folder: "skills/review",
+                name: "review",
+                description: "Review a change.",
+                files: 2,
+                runnable: ["run.sh"],
+                installed: false,
+              },
+            ],
+            truncated: false,
+          }),
+        addFromRepository: (input) =>
+          Effect.sync(() => {
+            commands.push(input);
+            return { added: [{ name: "review", path: "~/.claude/skills/review" }], left: [] };
+          }),
         list: () =>
           Effect.succeed({
             agents: [
@@ -177,5 +198,35 @@ it.effect("switches nothing when a name is not a skill", () =>
     ).toMatchObject({ code: "invalid_request" });
     const settings = yield* (yield* Settings.ServerSettingsService).getSettings;
     expect(settings.disabledSkills).toEqual([]);
+  }).pipe(Effect.provide(layerSkills)),
+);
+
+it.effect("lists a repository's skills, then installs the version listed", () =>
+  Effect.gen(function* () {
+    commands.length = 0;
+    const listing = yield* call("t3_skill_repository", { repository: "owner/skills" });
+    expect(listing).toMatchObject({
+      skills: [{ folder: "skills/review", name: "review", runnable: ["run.sh"] }],
+    });
+    expect(commands).toEqual([]);
+
+    expect(
+      yield* call("t3_skill_repository", {
+        repository: "owner/skills",
+        add: { commit: "a".repeat(40), folders: ["skills/review"] },
+        agents: ["claude"],
+      }),
+    ).toEqual({ added: ["review"] });
+    expect(commands).toMatchObject([
+      { commit: "a".repeat(40), folders: ["skills/review"], drivers: [claude] },
+    ]);
+
+    expect(
+      yield* call("t3_skill_repository", {
+        repository: "owner/skills",
+        add: { commit: "a".repeat(40), folders: ["skills/review"] },
+        agents: ["cursor"],
+      }),
+    ).toMatchObject({ code: "invalid_request" });
   }).pipe(Effect.provide(layerSkills)),
 );

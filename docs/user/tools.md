@@ -98,6 +98,23 @@ each one and how often it was used.
   over. Both environments need a T3 Code version with this page. Links inside a skill are not copied.
 - **Uninstall** moves a skill's folders aside, and you can put them back.
 
+Where a skill came from, and updating it:
+
+- A skill's source is read from its git checkout, from what T3 Code recorded, or from the lock file
+  `npx skills` writes (`~/.agents/.skill-lock.json`). **Find sources** looks for the rest: it reads
+  the repositories this environment already points to, or the one you name, and records every skill
+  whose files match, with the exact version. Nothing is guessed, and a source you set is never
+  replaced. A skill you wrote can be marked **I wrote this**.
+- **Check for updates** compares each skill with its source. **Update available** means the author
+  changed it. **Edited here** means you did, and **Edited, update available** means both.
+- **Update** shows every file it would write and which can be run, then writes only files the
+  author changed. Files only you changed stay. If you and the author changed the same file, the
+  skill is left as it is unless you choose to replace your change. **Undo** puts every file back as
+  long as none was changed since. Skills in a git checkout, from a plugin, or reached through links
+  are not updated this way.
+- **Add from repository** lists a repository's skills and installs the ones you choose, as the
+  version listed, for the agents you pick. You can also ask an agent to do it.
+
 In the file, `"disabledSkills": ["grill-me"]` hides those skills from agents on the environment. Use
 each skill's exact name. Only Claude, Codex and OpenCode apply it; other agents have no way to hide
 one skill, so they can still use it. Claude also keeps the skills that come from its plugins.

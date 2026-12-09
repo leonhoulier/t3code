@@ -86,4 +86,39 @@ const SkillSwitchTool = Tool.make("t3_skill_switch", {
   }),
 }).annotate(Tool.Destructive, true);
 
-export const SkillToolkit = Toolkit.make(SkillsReadTool, SkillSwitchTool);
+const SkillRepositoryTool = Tool.make("t3_skill_repository", {
+  ...shared,
+  description:
+    "List a git repository's skills (`repository`: owner/repo or an https/ssh address). With `add` (`commit` and `folders` from the listing), install them for `agents` (default all) and record the source for updates. Skills can run files: say which are `runnable` first. Live full-access or default caller thread only.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    repository: TrimmedNonEmptyString,
+    add: Schema.optional(
+      Schema.Struct({
+        commit: TrimmedNonEmptyString,
+        folders: Schema.NonEmptyArray(TrimmedNonEmptyString),
+      }),
+    ),
+    agents: Schema.optional(Schema.Array(Schema.String)),
+  }),
+  success: Schema.Struct({
+    commit: Schema.optionalKey(Schema.String),
+    skills: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          folder: Schema.String,
+          name: Schema.String,
+          description: Schema.optionalKey(Schema.String),
+          runnable: Schema.optionalKey(Schema.Array(Schema.String)),
+          installed: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
+    ),
+    added: Schema.optionalKey(Schema.Array(Schema.String)),
+    left: Schema.optionalKey(
+      Schema.Array(Schema.Struct({ name: Schema.String, reason: Schema.String })),
+    ),
+  }),
+}).annotate(Tool.Destructive, true);
+
+export const SkillToolkit = Toolkit.make(SkillsReadTool, SkillSwitchTool, SkillRepositoryTool);

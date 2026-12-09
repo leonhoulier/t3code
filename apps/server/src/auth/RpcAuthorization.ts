@@ -120,6 +120,12 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.skillLibrarySave]: AuthProvidersManageScope,
   [WS_METHODS.skillLibrarySetSource]: AuthProvidersManageScope,
   [WS_METHODS.skillLibraryCheckUpdates]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryFindSources]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryPlanUpdate]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryRepository]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryAddFromRepository]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryUpdate]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryUndoUpdate]: AuthProvidersManageScope,
   [WS_METHODS.peerLinksList]: AuthAccessReadScope,
   // Names only, so a client that reads threads can open a linked environment's.
   [WS_METHODS.peerLinksNames]: AuthOrchestrationReadScope,

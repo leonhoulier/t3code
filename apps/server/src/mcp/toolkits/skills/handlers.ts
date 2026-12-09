@@ -43,7 +43,58 @@ const library = Effect.gen(function* () {
   return { providers, skills, all, label, alwaysIn };
 });
 
+/** What was listed, kept short: a repository can hold hundreds of skills. */
+const LISTED = 100;
+
 export const layer = McpToolAccess.toLayer(SkillToolkit, {
+  t3_skill_repository: McpToolAccess.writesEnvironment(({ repository, add, agents }, check) =>
+    Effect.gen(function* () {
+      const { providers, skills } = yield* library;
+      const failed = (error: { readonly message: string }) => invalid(error.message);
+      if (add === undefined) {
+        const listing = yield* skills.repository({ repository }).pipe(Effect.mapError(failed));
+        return {
+          commit: listing.commit,
+          skills: listing.skills.slice(0, LISTED).map((entry) => ({
+            folder: entry.folder,
+            name: entry.name,
+            ...(entry.description === undefined
+              ? {}
+              : { description: entry.description.slice(0, 200) }),
+            ...(entry.runnable.length === 0 ? {} : { runnable: entry.runnable.slice(0, 10) }),
+            ...(entry.installed ? { installed: true } : {}),
+          })),
+        };
+      }
+      // The turn may have ended, or the thread's modes changed, while this waited.
+      yield* check;
+      const known = (yield* skills.list(providers)).agents;
+      const chosen =
+        agents === undefined || agents.length === 0
+          ? known
+          : known.filter((agent) =>
+              agents.some((name) =>
+                [agent.label, agent.driver].some((own) => own.toLowerCase() === name.toLowerCase()),
+              ),
+            );
+      if (chosen.length === 0) return yield* invalid("None of those agents reads skills here.");
+      const result = yield* skills
+        .addFromRepository({
+          repository,
+          commit: add.commit,
+          folders: add.folders,
+          drivers: chosen.map((agent) => agent.driver) as [
+            (typeof chosen)[number]["driver"],
+            ...Array<(typeof chosen)[number]["driver"]>,
+          ],
+        })
+        .pipe(Effect.mapError(failed));
+      return {
+        added: result.added.map((entry) => entry.name),
+        ...(result.left.length === 0 ? {} : { left: result.left }),
+      };
+    }),
+  ),
   t3_skills_read: McpToolAccess.reads(({ projectId, search, usage, limit }) =>
     Effect.gen(function* () {
       const { settings, caller } = yield* access;

@@ -54,8 +54,12 @@ export const SkillSummary = Schema.Struct({
   description: Schema.optionalKey(Schema.String),
   /** Where the files came from, as far as they say, or where the user said they did. */
   repo: Schema.optionalKey(Schema.String),
-  /** The address the user set, when the files themselves name no repository. */
+  /** The address T3 keeps for it, when the files themselves name no repository. */
   sourceUrl: Schema.optionalKey(Schema.String),
+  /** The user wrote it, so no source is looked for. */
+  mine: Schema.optionalKey(Schema.Boolean),
+  /** The files are a git checkout, so git updates it and T3 never writes there. */
+  checkout: Schema.optionalKey(Schema.Boolean),
   author: Schema.optionalKey(Schema.String),
   copies: Schema.Array(SkillCopy),
   readBy: Schema.Array(SkillReader),
@@ -148,19 +152,162 @@ export const SkillLibrarySetSourceInput = Schema.Struct({
   names: Schema.NonEmptyArray(TrimmedNonEmptyString),
   /** `owner/repo` or an https or ssh address. Empty forgets it. */
   url: Schema.String,
+  /** Marks them as the user's own, in place of an address. */
+  mine: Schema.optionalKey(Schema.Boolean),
 });
 export type SkillLibrarySetSourceInput = typeof SkillLibrarySetSourceInput.Type;
 
+/**
+ * `behind`: the author changed it. `edited`: it was changed here. `differs`: both, or
+ * there is no telling.
+ */
+export const SkillUpdate = Schema.Struct({
+  name: Schema.String,
+  state: Schema.Literals(["current", "behind", "edited", "differs", "missing", "unreachable"]),
+});
+export type SkillUpdate = typeof SkillUpdate.Type;
+
 export const SkillLibraryUpdateCheck = Schema.Struct({
-  results: Schema.Array(
+  results: Schema.Array(SkillUpdate),
+});
+export type SkillLibraryUpdateCheck = typeof SkillLibraryUpdateCheck.Type;
+
+export const SkillLibraryFindSourcesInput = Schema.Struct({
+  /** Match against this repository only, not the ones T3 already knows. */
+  repository: Schema.optionalKey(Schema.String),
+});
+export type SkillLibraryFindSourcesInput = typeof SkillLibraryFindSourcesInput.Type;
+
+export const SkillLibraryFindSourcesResult = Schema.Struct({
+  /** The skills whose source and version were just recorded. */
+  found: Schema.Array(Schema.Struct({ ...SkillUpdate.fields, repo: Schema.String })),
+  /** The repositories that couldn't be read. */
+  unreachable: Schema.Array(Schema.String),
+  /** How many skills still name no source and aren't marked as the user's own. */
+  remaining: Schema.Int,
+});
+export type SkillLibraryFindSourcesResult = typeof SkillLibraryFindSourcesResult.Type;
+
+/** Why T3 Code won't write an update itself. */
+export const SkillUpdateBlock = Schema.Literals([
+  /** A git checkout, which git or its own upgrade command should move. */
+  "checkout",
+  "noSource",
+  "unreachable",
+  "missing",
+  /** A plugin's files or an app's own. */
+  "managed",
+  /** It goes through links, or has a file where a folder should be. */
+  "linked",
+  "tooLarge",
+]);
+export type SkillUpdateBlock = typeof SkillUpdateBlock.Type;
+
+export const SkillLibraryPlanUpdateInput = Schema.Struct({
+  names: Schema.NonEmptyArray(TrimmedNonEmptyString),
+});
+export type SkillLibraryPlanUpdateInput = typeof SkillLibraryPlanUpdateInput.Type;
+
+export const SkillUpdatePlan = Schema.Struct({
+  name: Schema.String,
+  repo: Schema.optionalKey(Schema.String),
+  /** The version the plan was made from, which applying it names. */
+  commit: Schema.optionalKey(Schema.String),
+  files: Schema.Array(
+    Schema.Struct({
+      path: Schema.String,
+      /** `keep`: changed here and not by the author, so left alone. */
+      change: Schema.Literals(["add", "change", "remove", "keep"]),
+      /** A script an agent could run. */
+      runnable: Schema.Boolean,
+      /** Changed here and by the author, so writing it loses the change made here. */
+      conflict: Schema.Boolean,
+    }),
+  ),
+  blocked: Schema.optionalKey(SkillUpdateBlock),
+});
+export type SkillUpdatePlan = typeof SkillUpdatePlan.Type;
+
+export const SkillLibraryPlanUpdateResult = Schema.Struct({
+  plans: Schema.Array(SkillUpdatePlan),
+});
+export type SkillLibraryPlanUpdateResult = typeof SkillLibraryPlanUpdateResult.Type;
+
+export const SkillLibraryUpdateInput = Schema.Struct({
+  updates: Schema.NonEmptyArray(
+    Schema.Struct({ name: TrimmedNonEmptyString, commit: TrimmedNonEmptyString }),
+  ),
+  /** Also write over files changed both here and by the author. */
+  replaceEdited: Schema.optionalKey(Schema.Boolean),
+});
+export type SkillLibraryUpdateInput = typeof SkillLibraryUpdateInput.Type;
+
+export const SkillLibraryUpdateResult = Schema.Struct({
+  updated: Schema.Array(Schema.String),
+  /** The skills with a copy left as it was. */
+  left: Schema.Array(
     Schema.Struct({
       name: Schema.String,
-      /** `current` and `differs` compare the SKILL.md only. */
-      state: Schema.Literals(["current", "differs", "missing", "unreachable"]),
+      reason: Schema.Union([SkillUpdateBlock, Schema.Literals(["edited", "moved"])]),
+    }),
+  ),
+  /** Takes the update back. Absent when nothing was written. */
+  id: Schema.optionalKey(Schema.String),
+});
+export type SkillLibraryUpdateResult = typeof SkillLibraryUpdateResult.Type;
+
+export const SkillLibraryRepositoryInput = Schema.Struct({
+  /** `owner/repo` or an https or ssh address. */
+  repository: TrimmedNonEmptyString,
+});
+export type SkillLibraryRepositoryInput = typeof SkillLibraryRepositoryInput.Type;
+
+/** The skills a repository holds, as it is now. */
+export const SkillLibraryRepository = Schema.Struct({
+  repo: Schema.String,
+  /** The version listed, which adding names. */
+  commit: Schema.String,
+  skills: Schema.Array(
+    Schema.Struct({
+      /** Where it is in the repository, which adding takes. */
+      folder: Schema.String,
+      /** The folder name it would be installed as. */
+      name: Schema.String,
+      description: Schema.optionalKey(Schema.String),
+      files: Schema.Int,
+      /** The scripts an agent could run. */
+      runnable: Schema.Array(Schema.String),
+      /** A skill of this name is already installed. */
+      installed: Schema.Boolean,
+    }),
+  ),
+  /** More skills than are listed. */
+  truncated: Schema.Boolean,
+});
+export type SkillLibraryRepository = typeof SkillLibraryRepository.Type;
+
+export const SkillLibraryAddInput = Schema.Struct({
+  repository: TrimmedNonEmptyString,
+  commit: TrimmedNonEmptyString,
+  folders: Schema.NonEmptyArray(TrimmedNonEmptyString),
+  /** The agents that should have it. The first gets the files and the others a link. */
+  drivers: Schema.NonEmptyArray(ProviderDriverKind),
+});
+export type SkillLibraryAddInput = typeof SkillLibraryAddInput.Type;
+
+export const SkillLibraryAddResult = Schema.Struct({
+  added: Schema.Array(Schema.Struct({ name: Schema.String, path: Schema.String })),
+  left: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      reason: Schema.Literals(["occupied", "tooLarge", "moved", "missing", "unreadable"]),
     }),
   ),
 });
-export type SkillLibraryUpdateCheck = typeof SkillLibraryUpdateCheck.Type;
+export type SkillLibraryAddResult = typeof SkillLibraryAddResult.Type;
+
+export const SkillLibraryUndoUpdateInput = Schema.Struct({ id: TrimmedNonEmptyString });
+export type SkillLibraryUndoUpdateInput = typeof SkillLibraryUndoUpdateInput.Type;
 
 export const SkillLibraryDocumentsInput = Schema.Struct({ name: TrimmedNonEmptyString });
 export type SkillLibraryDocumentsInput = typeof SkillLibraryDocumentsInput.Type;
@@ -237,6 +384,7 @@ export class SkillLibraryError extends Schema.TaggedError<SkillLibraryError>()(
       "unsupportedAgent",
       "inUse",
       "invalidSource",
+      "unreachable",
       "tooLarge",
       "invalidFiles",
       "changed",
@@ -264,6 +412,8 @@ export class SkillLibraryError extends Schema.TaggedError<SkillLibraryError>()(
         const more = users.length > 3 ? ` and ${users.length - 3} more` : "";
         return `${this.path} stays: ${users.slice(0, 3).join(", ")}${more} use files inside it. Uninstall them together.`;
       }
+      case "unreachable":
+        return `That repository couldn't be read. Check the address and your access to it.`;
       case "invalidSource":
         return `That isn't a repository address. Use owner/repo, or an https or ssh address without a password.`;
       case "tooLarge":

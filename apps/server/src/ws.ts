@@ -3606,6 +3606,19 @@ export const layerWsRpc = (
         [WS_METHODS.skillLibrarySave]: (input) => skillLibrary.save(input),
         [WS_METHODS.skillLibrarySetSource]: (input) => skillLibrary.setSource(input),
         [WS_METHODS.skillLibraryCheckUpdates]: () => skillLibrary.checkUpdates,
+        [WS_METHODS.skillLibraryPlanUpdate]: (input) => skillLibrary.planUpdate(input),
+        [WS_METHODS.skillLibraryRepository]: (input) => skillLibrary.repository(input),
+        [WS_METHODS.skillLibraryAddFromRepository]: (input) =>
+          skillLibrary.addFromRepository(input),
+        [WS_METHODS.skillLibraryUpdate]: (input) => skillLibrary.update(input),
+        [WS_METHODS.skillLibraryUndoUpdate]: (input) => skillLibrary.undoUpdate(input),
+        [WS_METHODS.skillLibraryFindSources]: (input) =>
+          projectStore.listShells().pipe(
+            Effect.map((projects) => projects.map((project) => project.workspaceRoot)),
+            // Projects only add places to look.
+            Effect.orElseSucceed(() => []),
+            Effect.flatMap((projects) => skillLibrary.findSources(input, projects)),
+          ),
         [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
           const thread =
             input.threadId === undefined

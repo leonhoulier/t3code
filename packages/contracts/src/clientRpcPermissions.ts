@@ -35,6 +35,12 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.skillLibrarySave]: AuthProvidersManageScope,
   [WS_METHODS.skillLibrarySetSource]: AuthProvidersManageScope,
   [WS_METHODS.skillLibraryCheckUpdates]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryFindSources]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryPlanUpdate]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryRepository]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryAddFromRepository]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryUpdate]: AuthProvidersManageScope,
+  [WS_METHODS.skillLibraryUndoUpdate]: AuthProvidersManageScope,
   [WS_METHODS.providerMcpSignInComplete]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
