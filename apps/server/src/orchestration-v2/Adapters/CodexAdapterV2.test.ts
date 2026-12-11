@@ -671,6 +671,7 @@ function codexReplayPreamble(input: {
   readonly nativeTurnId: string;
   readonly prompt: string;
   readonly sentPrompt?: string;
+  readonly skillInputs?: ReadonlyArray<{ type: "skill"; name: string; path: string }>;
   readonly effort?: string;
   readonly interactionMode?: "plan" | "default";
   readonly turnPolicy?: Pick<
@@ -768,7 +769,10 @@ function codexReplayPreamble(input: {
         method: "turn/start",
         params: {
           threadId: input.nativeThreadId,
-          input: [{ type: "text", text: input.sentPrompt ?? input.prompt }],
+          input: [
+            { type: "text", text: input.sentPrompt ?? input.prompt },
+            ...(input.skillInputs ?? []),
+          ],
           cwd: "/workspace",
           model: "gpt-5.4",
           approvalPolicy: "never",
@@ -2846,6 +2850,108 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           },
         },
       ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("names the file of a skill whose $name two enabled files share", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "shared-skill-thread";
+      const nativeTurnId = "shared-skill-turn";
+      const prompt = "Use $dup and $solo.";
+      const skill = (name: string, path: string, enabled = true) => ({
+        name,
+        path,
+        enabled,
+        description: name,
+        scope: "user",
+      });
+      const preamble = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId,
+        prompt,
+        skillInputs: [{ type: "skill", name: "dup", path: "/home/.agents/skills/dup/SKILL.md" }],
+      });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "shared-skill-name",
+          entries: [
+            ...preamble.slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "thread/name/set",
+              frame: {
+                id: 3,
+                method: "thread/name/set",
+                params: { threadId: nativeThreadId, name: CODEX_TEST_THREAD_TITLE },
+              },
+            },
+            { type: "emit_inbound", label: "thread/name/set", frame: { id: 3, result: {} } },
+            {
+              type: "expect_outbound",
+              label: "skills/list",
+              frame: { id: 4, method: "skills/list", params: { cwds: ["/workspace"] } },
+            },
+            {
+              type: "emit_inbound",
+              label: "skills/list",
+              frame: {
+                id: 4,
+                result: {
+                  data: [
+                    {
+                      cwd: "/workspace",
+                      errors: [],
+                      skills: [
+                        skill("dup", "/home/.agents/skills/dup/SKILL.md"),
+                        skill("dup", "/home/.codex/skills/dup/SKILL.md"),
+                        skill("solo", "/home/.agents/skills/solo/SKILL.md", false),
+                        skill("solo", "/home/.codex/skills/solo/SKILL.md"),
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            ...preamble
+              .slice(5)
+              .map((entry) =>
+                entry.type !== "runtime_exit" && entry.label === "turn/start"
+                  ? withReplayRequestId(entry, 5)
+                  : entry,
+              ),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ],
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("shared-skill-attempt"),
+          text: prompt,
+        }),
+      );
+      yield* harness.firstTerminal;
     }).pipe(
       Effect.scoped,
       Effect.provide(

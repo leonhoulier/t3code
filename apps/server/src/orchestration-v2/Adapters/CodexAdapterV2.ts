@@ -589,6 +589,21 @@ function codexSkillMentionText(text: string): string {
   return text.replace(SKILL_MENTION_PATTERN, "$1$$$2");
 }
 
+/**
+ * Codex adds no instructions for a `$name` that two enabled skill files share. Name the
+ * file of the first one, which is the row the composer shows.
+ */
+function codexSharedSkillInputs(
+  mentioned: ReadonlySet<string>,
+  response: CodexSchema.V2SkillsListResponse,
+): Array<CodexSchema.V2TurnStartParams__UserInput> {
+  const skills = response.data.flatMap((entry) => entry.skills);
+  return [...mentioned].flatMap((name) => {
+    const [first, second] = skills.filter((skill) => skill.enabled && skill.name === name);
+    return first && second ? [{ type: "skill" as const, name, path: first.path }] : [];
+  });
+}
+
 const BACKGROUND_COMMAND_DETAIL_COMMAND_MAX_LENGTH = 200;
 const BACKGROUND_COMMAND_DETAIL_OUTPUT_TAIL_MAX_LENGTH = 1_000;
 
@@ -4499,6 +4514,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             | ProviderAdapter.ProviderAdapterV2SteerInput,
             "message"
           >,
+          // Omitted for a steer: Codex loads no skill from one.
+          skillsCwd?: string | null,
         ) {
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
           const text = yield* providerMessageTextWithAttachmentPaths({
@@ -4523,6 +4540,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             { concurrency: 1 },
           );
           inputItems.push(...attachmentItems);
+          const mentionedSkills = new Set(
+            Array.from(
+              codexSkillMentionText(turnInput.message.text).matchAll(SKILL_MENTION_PATTERN),
+              (match) => match[2]!,
+            ),
+          );
+          if (skillsCwd !== undefined && mentionedSkills.size > 0) {
+            const skillInputs = yield* client
+              .request("skills/list", skillsCwd === null ? {} : { cwds: [skillsCwd] })
+              .pipe(
+                Effect.map((response) => codexSharedSkillInputs(mentionedSkills, response)),
+                // The turn can still run without the file, as it did before.
+                Effect.catch(() => Effect.logDebug("Codex skill list failed.").pipe(Effect.as([]))),
+                withAppServerDeadline("skills/list"),
+              );
+            inputItems.push(...skillInputs);
+          }
           if (inputItems.length === 0) {
             return yield* toProtocolError("Turn requires non-empty text or attachments.");
           }
@@ -8760,7 +8794,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               input =
                 activeGoal === undefined
                   ? codexInput
-                  : yield* toCodexInput(withRestartGoalContext(turnInput.message, activeGoal));
+                  : yield* toCodexInput(
+                      withRestartGoalContext(turnInput.message, activeGoal),
+                      turnInput.runtimePolicy.cwd,
+                    );
             }
             pendingTurn.hasPrompt = input.length > 0;
             pendingTurn.startSent = true;
@@ -9045,13 +9082,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               turnInput,
               threadId,
               command.type === "set"
-                ? toCodexInput({
-                    ...turnInput,
-                    message: {
-                      ...turnInput.message,
-                      text: `This thread's goal is already set. Do not call create_goal. Start working on it now: ${command.objective}`,
+                ? toCodexInput(
+                    {
+                      ...turnInput,
+                      message: {
+                        ...turnInput.message,
+                        text: `This thread's goal is already set. Do not call create_goal. Start working on it now: ${command.objective}`,
+                      },
                     },
-                  })
+                    turnInput.runtimePolicy.cwd,
+                  )
                 : Effect.succeed([]),
             );
           },
@@ -9542,7 +9582,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 goalsPausedForWake.has(nativeThreadId) &&
                 goalsByNativeThread.get(nativeThreadId)?.status === "paused"
               ) {
-                return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
+                return yield* activateGoal(
+                  turnInput,
+                  nativeThreadId,
+                  toCodexInput(turnInput, turnInput.runtimePolicy.cwd),
+                );
               }
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
@@ -9550,7 +9594,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
               yield* startNativeTurn(
                 turnInput,
-                !continuation ? yield* toCodexInput(turnInput) : [],
+                !continuation ? yield* toCodexInput(turnInput, turnInput.runtimePolicy.cwd) : [],
                 continuesRestartGoal,
               );
             }).pipe(
