@@ -6,6 +6,7 @@ import {
   ChevronRightIcon,
   EllipsisIcon,
   EyeOffIcon,
+  TriangleAlertIcon,
   InfoIcon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
@@ -490,8 +491,15 @@ function AgentControl({
       : (reader?.folders ?? 0) > 1
         ? gt`${{ agent: agent.label }} has ${{ count: reader?.folders }} copies`
         : gt`${{ agent: agent.label }} has it`;
-  const hint =
-    state === "ownOff"
+  // Codex adds no instructions for a name that two enabled files share. A link counts once.
+  const clash =
+    state !== "ownOff" &&
+    state !== "hidden" &&
+    agent.driver === "codex" &&
+    (reader?.folders ?? 0) - (reader?.off ?? 0) > 1;
+  const hint = clash
+    ? gt`${{ agent: agent.label }} loads none of them: it has several files with this name`
+    : state === "ownOff"
       ? gt`Turned off in ${{ agent: agent.label }}'s own settings`
       : state === "hidden"
         ? gt`Hidden from ${{ agent: agent.label }} by the switch`
@@ -512,6 +520,8 @@ function AgentControl({
         </Badge>
       ) : state === "hidden" ? (
         <EyeOffIcon className="size-3.5 text-muted-foreground" />
+      ) : clash ? (
+        <TriangleAlertIcon className="size-3.5 text-warning-foreground" />
       ) : (
         <CheckIcon className={cn("size-3.5", switched === "off" && "text-warning-foreground")} />
       )}
